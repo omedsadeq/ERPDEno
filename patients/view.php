@@ -2447,22 +2447,38 @@ require_once __DIR__ . '/../includes/case-button.php';
                                 <?php endif; ?>
                             </div>
                             <div class="apt-card-actions">
-                                <?php if ($apt['status'] === 'scheduled'): ?>
-                                <a href="<?= APP_URL ?>/appointments.php?confirm=<?= $apt['id'] ?>" class="apt-action-btn apt-action-confirm" title="پشتڕاستکردنەوە">
-                                    <i class="fas fa-check"></i>
-                                </a>
+                                <?php // the day's list, where the page's own actions and dialogs are ?>
+                                <?php $aptDayUrl = APP_URL . '/appointments.php?date=' . urlencode((string)$apt['appointment_date']) . '&hl=' . (int)$apt['id']; ?>
+                                <?php if (in_array($apt['status'], ['scheduled', 'rescheduled'], true)): ?>
+                                <form method="POST" action="<?= APP_URL ?>/appointments.php?date=<?= urlencode((string)$apt['appointment_date']) ?>" style="display:inline;">
+                                    <?= Csrf::field() ?>
+                                    <input type="hidden" name="action" value="update_status">
+                                    <input type="hidden" name="status" value="confirmed">
+                                    <input type="hidden" name="appointment_id" value="<?= (int)$apt['id'] ?>">
+                                    <button type="submit" class="apt-action-btn apt-action-confirm" title="پشتڕاستکردنەوە" style="border:0;cursor:pointer;font:inherit;">
+                                        <i class="fas fa-check"></i>
+                                    </button>
+                                </form>
                                 <?php endif; ?>
-                                <?php if (in_array($apt['status'], ['scheduled', 'confirmed'])): ?>
-                                <a href="<?= APP_URL ?>/appointments.php?checkin=<?= $apt['id'] ?>" class="apt-action-btn apt-action-checkin" title="ناردن بۆ چاوەڕوانی">
-                                    <i class="fas fa-user-check"></i>
-                                </a>
+                                <?php // a دواخراو appointment is a normal one on its new day: it checks in too ?>
+                                <?php if (in_array($apt['status'], ['scheduled', 'confirmed', 'rescheduled'], true)): ?>
+                                <form method="POST" action="<?= APP_URL ?>/appointments.php?date=<?= urlencode((string)$apt['appointment_date']) ?>" style="display:inline;">
+                                    <?= Csrf::field() ?>
+                                    <input type="hidden" name="action" value="check_in">
+                                    <input type="hidden" name="appointment_id" value="<?= (int)$apt['id'] ?>">
+                                    <button type="submit" class="apt-action-btn apt-action-checkin" title="ناردن بۆ ژووری چاوەڕوانی" style="border:0;cursor:pointer;font:inherit;">
+                                        <i class="fas fa-user-check"></i>
+                                    </button>
+                                </form>
                                 <?php endif; ?>
                                 <a href="tel:<?= htmlspecialchars($patient['phone']) ?>" class="apt-action-btn apt-action-call" title="پەیوەندی">
                                     <i class="fas fa-phone"></i>
                                 </a>
-                                <a href="<?= APP_URL ?>/appointments.php?cancel=<?= $apt['id'] ?>" class="apt-action-btn apt-action-cancel" title="هەڵوەشاندنەوە" onclick="return confirm('دڵنیایت لە هەڵوەشاندنەوەی مەوعید؟')">
+                                <?php if (!in_array($apt['status'], ['cancelled', 'completed', 'no_show'], true)): ?>
+                                <a href="<?= htmlspecialchars($aptDayUrl) ?>" class="apt-action-btn apt-action-cancel" title="هەڵوەشاندنەوە یان دواخستن — لە لیستی ئەو ڕۆژە">
                                     <i class="fas fa-times"></i>
                                 </a>
+                                <?php endif; ?>
                             </div>
                         </div>
                         <?php endforeach; ?>

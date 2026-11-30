@@ -2373,7 +2373,8 @@ function aptPickDate(e, label) {
                                         </button>
                                     </form>
                                     <?php endif; ?>
-                                    <?php if ($apt['status'] === 'scheduled' || $apt['status'] === 'confirmed'): ?>
+                                    <?php // a دواخراو appointment is a normal one on its new day: it checks in too ?>
+                                    <?php if (in_array($apt['status'], ['scheduled', 'confirmed', 'rescheduled'], true)): ?>
                                     <form method="POST" action="" style="display: inline;">
                                         <input type="hidden" name="action" value="check_in">
                                         <input type="hidden" name="appointment_id" value="<?= $apt['id'] ?>">
@@ -5106,4 +5107,37 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 </script>
 
+<?php
+// ?patient_id=N (the patient page's «مەوعیدی نوێ», with ?reschedule=<old id>):
+// the new-appointment dialog opens with that patient chosen — and the old
+// appointment's doctor and work, when it was theirs — instead of a bare list.
+$prefillPatient = (int)($_GET['patient_id'] ?? 0) > 0
+    ? $db->fetch("SELECT id, full_name, phone FROM patients WHERE id = :id", ['id' => (int)$_GET['patient_id']])
+    : null;
+if ($prefillPatient) {
+    $prefillFrom = (int)($_GET['reschedule'] ?? 0) > 0
+        ? $db->fetch("SELECT doctor_id, work_type_id FROM appointments WHERE id = :id AND patient_id = :pid",
+            ['id' => (int)$_GET['reschedule'], 'pid' => (int)$prefillPatient['id']])
+        : null;
+    ?>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    if (typeof openDialog !== 'function' || typeof selectPatient !== 'function') return;
+    openDialog('newAppointmentDialog');
+    selectPatient(<?= (int)$prefillPatient['id'] ?>, <?= json_encode((string)$prefillPatient['full_name'], JSON_UNESCAPED_UNICODE) ?>, <?= json_encode((string)$prefillPatient['phone'], JSON_UNESCAPED_UNICODE) ?>);
+    <?php if ($prefillFrom): ?>
+    var form = document.getElementById('appointmentForm');
+    var doc = form && form.querySelector('select[name="doctor_id"]');
+    if (doc && doc.querySelector('option[value="<?= (int)$prefillFrom['doctor_id'] ?>"]')) {
+        doc.value = '<?= (int)$prefillFrom['doctor_id'] ?>';
+        if (typeof refreshSmartTimePicker === 'function') refreshSmartTimePicker();
+    }
+    var work = form && form.querySelector('select[name="work_type_id"]');
+    if (work && work.querySelector('option[value="<?= (int)($prefillFrom['work_type_id'] ?? 0) ?>"]')) work.value = '<?= (int)($prefillFrom['work_type_id'] ?? 0) ?>';
+    <?php endif; ?>
+});
+</script>
+    <?php
+}
+?>
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

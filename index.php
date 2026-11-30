@@ -1274,7 +1274,7 @@ if ($isAdmin) {
                     <?php if (case_button_allowed($auth, (int)$apt['patient_id'])): ?>
                     <?= case_button((int)$apt['patient_id'], ['size' => 'sm', 'doctor' => (int)$apt['doctor_id']]) ?>
                     <?php endif; ?>
-                    <?php if (in_array($apt['status'], ['scheduled', 'confirmed'], true)): // هات: into the waiting room (appointments.php check_in) ?>
+                    <?php if (in_array($apt['status'], ['scheduled', 'confirmed', 'rescheduled'], true)): // هات: into the waiting room (appointments.php check_in); a دواخراو one on its new day too ?>
                     <form method="POST" action="<?= APP_URL ?>/appointments.php">
                         <?= Csrf::field() ?>
                         <input type="hidden" name="action" value="check_in">
