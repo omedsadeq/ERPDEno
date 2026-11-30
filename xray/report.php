@@ -7,7 +7,9 @@
  * waiting for the accountant, and what was free. Filters: the period (by the
  * request's date or the money's date), the doctor (the clinic's or an outside
  * one), the type, the money state, the X-ray room's state and a search.
- * Prints, and exports to CSV (Excel).
+ * The list is one row per patient per day — their X-rays of the day together
+ * (OPG + CBCT), the money summed — or, on request, one row per request.
+ * PDF (mPDF, _report_pdf.php), CSV (Excel) and print.
  *
  * The money reading is the income reports' (XrayManager::getCashIncome /
  * remainingAmountSql): a request in the debt channel (patient_xray_debts)
@@ -43,6 +45,8 @@ $money = (string)($_GET['money'] ?? '');
 $room = (string)($_GET['room'] ?? '');
 $search = trim((string)($_GET['q'] ?? ''));
 $withCancelled = !empty($_GET['cancelled']);
+// «بە نەخۆش»: a patient's requests of one day as one row; «بە داواکاری»: each its own
+$rowsMode = ($_GET['rows'] ?? '') === 'request' ? 'request' : 'patient';
 
 const XR_MONEY_STATES = [
     'paid'     => ['دراوە (نەقد)', '#15803d', '#dcfce7'],
@@ -162,20 +166,94 @@ foreach ($rows as $r) {
 }
 $tot['patients'] = count($patients);
 
+// ── the list: a patient's requests of one day as one row (or each request its own) ──
+$m = fn($v) => number_format((float)$v);
+$e = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
+$shortType = static fn(string $k): string => preg_replace('/\s*\(.*\)$/', '', XrayManager::TYPES[$k] ?? $k);
+$atOf = static fn(array $r) => substr($basis === 'money' ? ($r['paid_at'] ?: $r['accountant_approved_at'] ?: $r['created_at']) : $r['created_at'], 0, 16);
+$list = [];
+foreach ($rows as $r) {
+    $at = $atOf($r);
+    $key = $rowsMode === 'patient' ? (int)$r['patient_id'] . '|' . substr($at, 0, 10) : 'r' . (int)$r['id'];
+    if (!isset($list[$key])) {
+        $list[$key] = ['patient_id' => (int)$r['patient_id'], 'patient_name' => (string)$r['patient_name'], 'patient_code' => (string)$r['patient_code'],
+            'patient_phone' => (string)$r['patient_phone'], 'doctors' => [], 'external' => false, 'at' => $at, 'types' => [], 'numbers' => [],
+            'rooms' => [], 'states' => [], 'n' => 0, 'price' => 0.0, 'discount' => 0.0, 'final' => 0.0, 'received' => 0.0, 'remaining' => 0.0];
+    }
+    $g = &$list[$key];
+    $g['n']++;
+    $g['at'] = min($g['at'], $at);
+    $g['doctors'][(string)$r['doctor_name']] = true;
+    $g['external'] = $g['external'] || !empty($r['external_doctor_id']);
+    $tl = $shortType((string)$r['xray_type']);
+    $g['types'][$tl] = ($g['types'][$tl] ?? 0) + 1;
+    $g['numbers'][] = (string)$r['request_number'];
+    $g['rooms'][(string)$r['request_status']] = true;
+    $g['states'][(string)$r['money_state']] = true;
+    foreach (['price', 'discount', 'final', 'received', 'remaining'] as $c) {
+        $g[$c] += (float)$r[$c];
+    }
+    unset($g);
+}
+$list = array_values($list);
+/** One money state for a row of several requests: the same reading as a single one, on the sums. */
+$stateOf = static function (array $g): string {
+    if (isset($g['states']['refunded']) && count($g['states']) === 1) {
+        return 'refunded';
+    }
+    if (isset($g['states']['pending'])) {
+        return 'pending';
+    }
+    if ($g['remaining'] > 0.009) {
+        return $g['received'] > 0.009 ? 'partial' : 'debt';
+    }
+    return $g['final'] > 0.009 ? 'paid' : 'free';
+};
+$typesOf = static fn(array $g): string => implode(' + ', array_map(fn($t, $n) => $t . ($n > 1 ? ' ×' . $n : ''), array_keys($g['types']), $g['types']));
+$roomsOf = static fn(array $g): string => implode('، ', array_map(fn($k) => XR_ROOM_STATES[$k] ?? $k, array_keys($g['rooms'])));
+// the filters, as words (the PDF's head)
+$filterWords = [];
+if (preg_match('/^u:(\d+)$/', $doctor, $fm)) {
+    $filterWords[] = 'دکتۆر: ' . ($db->fetch("SELECT full_name FROM users WHERE id = :id", ['id' => (int)$fm[1]])['full_name'] ?? $doctor);
+} elseif (preg_match('/^e:(\d+)$/', $doctor, $fm)) {
+    $filterWords[] = 'دکتۆری دەرەوە: ' . ($db->fetch("SELECT name FROM xray_external_doctors WHERE id = :id", ['id' => (int)$fm[1]])['name'] ?? $doctor);
+} elseif ($doctor === 'external') {
+    $filterWords[] = 'دکتۆرانی دەرەوە';
+}
+if ($type !== '') {
+    $filterWords[] = 'جۆر: ' . (XrayManager::TYPES[$type] ?? $type);
+}
+if (isset(XR_MONEY_STATES[$money])) {
+    $filterWords[] = 'پارە: ' . XR_MONEY_STATES[$money][0];
+}
+if (isset(XR_ROOM_STATES[$room])) {
+    $filterWords[] = 'ئێکسڕەی: ' . XR_ROOM_STATES[$room];
+}
+if ($search !== '') {
+    $filterWords[] = 'گەڕان: «' . $search . '»';
+}
+if ($withCancelled) {
+    $filterWords[] = 'لەگەڵ هەڵوەشاوەکان';
+}
+
+// ── PDF (mPDF) ──
+if (($_GET['export'] ?? '') === 'pdf') {
+    require __DIR__ . '/_report_pdf.php';   // outputs and exits
+}
+
 // ── CSV (opens in Excel) ──
 if (($_GET['export'] ?? '') === 'csv') {
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="xray-report-' . $from . ($from !== $to ? '_' . $to : '') . '.csv"');
     $out = fopen('php://output', 'w');
     fwrite($out, "\xEF\xBB\xBF");
-    fputcsv($out, ['#', 'بەروار', 'ژمارە', 'نەخۆش', 'کۆد', 'مۆبایل', 'دکتۆر', 'جۆر', 'نرخ', 'داشکاندن', 'کۆی کۆتایی', 'وەرگیراو', 'ماوە', 'دۆخی پارە', 'دۆخی ئێکسڕەی'], ',', '"', '');
-    foreach ($rows as $i => $r) {
-        fputcsv($out, [$i + 1, substr($r['created_at'], 0, 16), $r['request_number'], $r['patient_name'], $r['patient_code'], $r['patient_phone'],
-            $r['doctor_name'], XrayManager::TYPES[$r['xray_type']] ?? $r['xray_type'], (float)$r['price'], (float)$r['discount'], (float)$r['final'],
-            (float)$r['received'], (float)$r['remaining'], XR_MONEY_STATES[$r['money_state']][0] ?? $r['money_state'],
-            XR_ROOM_STATES[$r['request_status']] ?? $r['request_status']], ',', '"', '');
+    fputcsv($out, ['#', 'بەروار', 'ژمارەی داواکاری', 'نەخۆش', 'کۆد', 'مۆبایل', 'دکتۆر', 'ئێکسڕەی', 'ژمارە', 'نرخ', 'داشکاندن', 'کۆی کۆتایی', 'وەرگیراو', 'ماوە', 'دۆخی پارە', 'دۆخی ئێکسڕەی'], ',', '"', '');
+    foreach ($list as $i => $g) {
+        fputcsv($out, [$i + 1, $g['at'], implode(' ', $g['numbers']), $g['patient_name'], $g['patient_code'], $g['patient_phone'],
+            implode('، ', array_keys($g['doctors'])) . ($g['external'] ? ' (دەرەوە)' : ''), $typesOf($g), $g['n'], (float)$g['price'], (float)$g['discount'], (float)$g['final'],
+            (float)$g['received'], (float)$g['remaining'], XR_MONEY_STATES[$stateOf($g)][0] ?? '', $roomsOf($g)], ',', '"', '');
     }
-    fputcsv($out, ['', 'کۆ', '', $tot['patients'] . ' نەخۆش', '', '', '', $tot['requests'] . ' داواکاری', '', $tot['discount'], $tot['final'], $tot['received'], $tot['remaining'], '', ''], ',', '"', '');
+    fputcsv($out, ['', 'کۆ', '', $tot['patients'] . ' نەخۆش', '', '', '', '', $tot['requests'], '', $tot['discount'], $tot['final'], $tot['received'], $tot['remaining'], '', ''], ',', '"', '');
     fclose($out);
     exit;
 }
@@ -191,7 +269,8 @@ $externals = $db->tableExists('xray_external_doctors')
 
 $qs = fn(array $over) => '?' . http_build_query(array_filter(array_merge(
     ['from' => $from, 'to' => $to, 'basis' => $basis === 'money' ? 'money' : null, 'doctor' => $doctor, 'type' => $type,
-     'money' => $money, 'room' => $room, 'q' => $search, 'cancelled' => $withCancelled ? 1 : null],
+     'money' => $money, 'room' => $room, 'q' => $search, 'cancelled' => $withCancelled ? 1 : null,
+     'rows' => $rowsMode === 'request' ? 'request' : null],
     $over
 ), fn($v) => $v !== null && $v !== ''));
 $presets = [
@@ -202,8 +281,6 @@ $presets = [
     ['ئەم مانگە', date('Y-m-01'), $today],
     ['مانگی پێشوو', date('Y-m-01', strtotime('first day of last month')), date('Y-m-t', strtotime('first day of last month'))],
 ];
-$m = fn($v) => number_format((float)$v);
-$e = fn($v) => htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8');
 $filtersOn = $doctor !== '' || $type !== '' || $money !== '' || $room !== '' || $search !== '' || $withCancelled || $basis === 'money';
 
 $pageTitle = 'ڕاپۆرتی ئێکسڕەی';
@@ -221,6 +298,11 @@ require_once __DIR__ . '/../includes/header.php';
 .xr-head .acts a,.xr-head .acts button{display:inline-flex;align-items:center;gap:6px;background:#fff;color:#0b5f8a;border:0;border-radius:999px;
     padding:7px 14px;font:inherit;font-size:13px;font-weight:700;text-decoration:none;cursor:pointer}
 .xr-head .acts a:hover,.xr-head .acts button:hover{background:#e0f2fe}
+.xr-head .acts a.is-pdf{background:#fff1f2;color:#be123c}
+.xr-head .acts a.is-pdf:hover{background:#ffe4e6}
+.xr-sub{font-size:12px;color:#64748b;padding:8px 14px;border-top:1px solid #eef2f5}
+.xr-tbl .xr-types-cell{white-space:nowrap;font-weight:700;color:#0b5f8a}
+.xr-tbl .xr-types-cell small{display:inline;color:#64748b;font-weight:600}
 
 .xr-filter{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:12px 14px;margin-bottom:12px;display:grid;gap:10px}
 .xr-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
@@ -294,8 +376,9 @@ a.xr-card:hover{box-shadow:0 6px 18px rgba(15,23,42,.12)}
                 · بەپێی <?= $basis === 'money' ? 'بەرواری پارەدان' : 'بەرواری داواکاری' ?></small>
         </div>
         <div class="acts">
-            <button type="button" onclick="window.print()"><i class="fas fa-print"></i> چاپکردن</button>
+            <a href="<?= $e($qs(['export' => 'pdf'])) ?>" target="_blank" class="is-pdf" title="ڕاپۆرتی PDF — A4 ـی پان"><i class="fas fa-file-pdf"></i> PDF</a>
             <a href="<?= $e($qs(['export' => 'csv'])) ?>"><i class="fas fa-file-excel"></i> Excel</a>
+            <button type="button" onclick="window.print()"><i class="fas fa-print"></i> چاپکردن</button>
         </div>
     </div>
 
@@ -362,6 +445,13 @@ a.xr-card:hover{box-shadow:0 6px 18px rgba(15,23,42,.12)}
             <label class="xr-f grow<?= $search !== '' ? ' on' : '' ?>"><i class="fas fa-search"></i>
                 <input type="search" name="q" value="<?= $e($search) ?>" placeholder="ناوی نەخۆش، مۆبایل، کۆد یان ژمارەی داواکاری…">
             </label>
+            <label class="xr-f<?= $rowsMode === 'request' ? ' on' : '' ?>" title="ڕیزەکانی لیستەکە">
+                <i class="fas fa-list"></i>
+                <select name="rows">
+                    <option value="patient">هەر نەخۆشێک یەک ڕیز (لە ڕۆژێکدا)</option>
+                    <option value="request" <?= $rowsMode === 'request' ? 'selected' : '' ?>>هەر داواکارییەک ڕیزێک</option>
+                </select>
+            </label>
             <label class="xr-chk"><input type="checkbox" name="cancelled" value="1" <?= $withCancelled ? 'checked' : '' ?>> هەڵوەشاوەکانیش</label>
             <button type="submit" class="xr-go"><i class="fas fa-filter"></i> پیشاندان</button>
             <?php if ($filtersOn): ?>
@@ -396,43 +486,46 @@ a.xr-card:hover{box-shadow:0 6px 18px rgba(15,23,42,.12)}
 
     <div class="xr-box">
         <?php if ($capped): ?><div class="xr-note"><i class="fas fa-info-circle"></i> تەنها ٣٬٠٠٠ داواکاری پیشان دەدرێت — ماوەکە کورتتر بکەرەوە یان پاڵاوتن بەکاربهێنە.</div><?php endif; ?>
-        <?php if (!$rows): ?>
+        <?php if (!$list): ?>
         <div class="xr-empty"><i class="fas fa-x-ray" style="font-size:30px;opacity:.4"></i><br>هیچ ئێکسڕەیەک لەم ماوەیەدا نییە</div>
         <?php else: ?>
         <div class="xr-scroll">
             <table class="xr-tbl">
                 <thead><tr>
-                    <th class="i">#</th><th>بەروار</th><th>نەخۆش</th><th>دکتۆر</th><th>جۆر</th>
+                    <th class="i">#</th><th>بەروار</th><th>نەخۆش</th><th>دکتۆر</th><th>ئێکسڕەی</th><th class="n">ژ.</th>
                     <th class="n">نرخ</th><th class="n">داشکاندن</th><th class="n">کۆی کۆتایی</th><th class="n">وەرگیراو</th><th class="n">ماوە</th>
                     <th>پارە</th><th>ئێکسڕەی</th>
                 </tr></thead>
                 <tbody>
-                <?php foreach ($rows as $i => $r): [$sl, $sc, $st] = XR_MONEY_STATES[$r['money_state']] ?? [$r['money_state'], '#475569', '#f1f5f9']; ?>
+                <?php foreach ($list as $i => $g): $gs = $stateOf($g); [$sl, $sc, $st] = XR_MONEY_STATES[$gs] ?? [$gs, '#475569', '#f1f5f9']; ?>
                     <tr>
                         <td class="i"><?= $i + 1 ?></td>
-                        <td class="n"><?= $e(substr($basis === 'money' ? ($r['paid_at'] ?: $r['accountant_approved_at'] ?: $r['created_at']) : $r['created_at'], 0, 16)) ?>
-                            <small><?= $e($r['request_number']) ?></small></td>
-                        <td><a href="<?= APP_URL ?>/patients/view.php?id=<?= (int)$r['patient_id'] ?>"><?= $e($r['patient_name']) ?></a>
-                            <small><?= $e($r['patient_code']) ?><?= $r['patient_phone'] ? ' · ' . $e($r['patient_phone']) : '' ?></small></td>
-                        <td class="nw"><?= $e($r['doctor_name']) ?><?= $r['external_doctor_id'] ? ' <small style="display:inline;color:#b45309">(دەرەوە)</small>' : '' ?></td>
-                        <td class="nw"><?= $e(XrayManager::TYPES[$r['xray_type']] ?? $r['xray_type']) ?></td>
-                        <td class="n"><?= $m($r['price']) ?></td>
-                        <td class="n"><?= (float)$r['discount'] > 0 ? $m($r['discount']) : '—' ?></td>
-                        <td class="n"><?= $m($r['final']) ?></td>
-                        <td class="n<?= (float)$r['received'] > 0 ? ' xr-pos' : '' ?>"><?= $m($r['received']) ?></td>
-                        <td class="n<?= (float)$r['remaining'] > 0 ? ' xr-neg' : '' ?>"><?= $m($r['remaining']) ?></td>
+                        <td class="n"><?= $e($g['at']) ?><small><?= $e(implode('، ', $g['numbers'])) ?></small></td>
+                        <td><a href="<?= APP_URL ?>/patients/view.php?id=<?= (int)$g['patient_id'] ?>"><?= $e($g['patient_name']) ?></a>
+                            <small><?= $e($g['patient_code']) ?><?= $g['patient_phone'] !== '' ? ' · ' . $e($g['patient_phone']) : '' ?></small></td>
+                        <td class="nw"><?= $e(implode('، ', array_keys($g['doctors']))) ?><?= $g['external'] ? ' <small style="display:inline;color:#b45309">(دەرەوە)</small>' : '' ?></td>
+                        <td class="xr-types-cell"><?= $e($typesOf($g)) ?></td>
+                        <td class="n"><?= $m($g['n']) ?></td>
+                        <td class="n"><?= $m($g['price']) ?></td>
+                        <td class="n"><?= $g['discount'] > 0.5 ? $m($g['discount']) : '—' ?></td>
+                        <td class="n"><?= $m($g['final']) ?></td>
+                        <td class="n<?= $g['received'] > 0.5 ? ' xr-pos' : '' ?>"><?= $m($g['received']) ?></td>
+                        <td class="n<?= $g['remaining'] > 0.5 ? ' xr-neg' : '' ?>"><?= $m($g['remaining']) ?></td>
                         <td><span class="xr-st" style="color:<?= $sc ?>;background:<?= $st ?>"><?= $sl ?></span></td>
-                        <td class="xr-room"><?= $e(XR_ROOM_STATES[$r['request_status']] ?? $r['request_status']) ?></td>
+                        <td class="xr-room"><?= $e($roomsOf($g)) ?></td>
                     </tr>
                 <?php endforeach; ?>
                 </tbody>
                 <tfoot><tr>
-                    <td></td><td>کۆ</td><td><?= $m($tot['patients']) ?> نەخۆش</td><td></td><td><?= $m($tot['requests']) ?> داواکاری</td>
+                    <td></td><td>کۆ</td><td><?= $m($tot['patients']) ?> نەخۆش</td><td></td><td></td><td class="n"><?= $m($tot['requests']) ?></td>
                     <td></td><td class="n"><?= $m($tot['discount']) ?></td><td class="n"><?= $m($tot['final']) ?></td>
                     <td class="n xr-pos"><?= $m($tot['received']) ?></td><td class="n xr-neg"><?= $m($tot['remaining']) ?></td><td colspan="2"></td>
                 </tr></tfoot>
             </table>
         </div>
+        <?php if ($rowsMode === 'patient'): ?>
+        <div class="xr-sub"><i class="fas fa-info-circle"></i> هەر نەخۆشێک لە ڕۆژێکدا یەک ڕیزە: ئێکسڕەیەکانی ئەو ڕۆژەی پێکەوە (ژمارەی داواکارییەکان لەژێر بەروارەکە) و پارەکانیان کۆکراوە — بۆ هەر داواکارییەک بە جیا، «هەر داواکارییەک ڕیزێک» هەڵبژێرە.</div>
+        <?php endif; ?>
         <?php endif; ?>
     </div>
 </div>
