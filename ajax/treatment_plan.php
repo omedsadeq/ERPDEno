@@ -305,7 +305,8 @@ if ($action === 'add_items') {
     $db->beginTransaction();
     try {
         foreach ($teeth as $tooth) {
-            $res = $plans->addItem($planId, ['tooth_number' => $tooth, 'quantity' => 1] + $_POST);
+            // quantity_per_tooth: two implants on one tooth (the chart's right click); 1 as before
+            $res = $plans->addItem($planId, ['tooth_number' => $tooth, 'quantity' => max(1, min(20, (int)($_POST['quantity_per_tooth'] ?? 1)))] + $_POST);
             if (empty($res['success'])) {
                 throw new RuntimeException(($res['message'] ?? 'هەڵە') . ' (ددان ' . $tooth . ')');
             }

@@ -4,7 +4,9 @@
  *
  * Every treatment of the catalog as a cell, the legend's look. Teeth picked on
  * the chart, one click on a work puts it on all of them at once — no second
- * button (and any works ticked before the teeth go in with it). Ctrl / Shift +
+ * button (and any works ticked before the teeth go in with it). A right click
+ * (a long press on a phone) asks how many times for each tooth — two implants
+ * on one tooth — and puts that quantity on. Ctrl / Shift +
  * click only ticks a work (several for the same teeth, numbered in click
  * order); the basket above the list shows the teeth, the works and the total,
  * and «زیادکردن» (or Enter) puts them all on through the page's own
@@ -226,7 +228,7 @@ function renderWorkTrayState() {
         prompt.innerHTML = picked.length
             ? '<i class="fas fa-hand-pointer"></i> کلیک لە ئیشێک بکە — ڕاستەوخۆ دەچێتە سەر '
               + (picked.length === 1 ? 'ددانی ' + escapeHtml(String(palmerOf(picked[0]))) : picked.length + ' ددان')
-              + ' <small class="wt-hint">(Ctrl + کلیک: چەند ئیشێک پێکەوە)</small>'
+              + ' <small class="wt-hint">(Ctrl + کلیک: چەند ئیشێک پێکەوە · کلیکی ڕاست: چەند جار بۆ یەک ددان، وەک دوو برغو)</small>'
             : '<i class="fas fa-tooth"></i> ددان لە چارتەکە هەڵبژێرە، پاشان کلیک لە ئیشەکە بکە';
     }
     renderWorkBasket();
@@ -274,7 +276,8 @@ function wtToggle(id) {
     if (at >= 0) wtPicked.splice(at, 1); else wtPicked.push(id);
     renderWorkBasket();
 }
-async function workTrayAddPicked() {
+/** $qtyPerTooth: how many of each ticked work go on each tooth (2: two implants on one tooth). */
+async function workTrayAddPicked(qtyPerTooth = 1) {
     const tray = document.getElementById('workTray');
     if (!tray || quickAddBusy || !wtPicked.length) return;
     if (!bulkSelected.length) {
@@ -288,7 +291,7 @@ async function workTrayAddPicked() {
     setQuickToothMode(bulkSelected.slice());
     tray.classList.add('is-busy');
     try {
-        const done = await quickAddTreatments(ids) || [];
+        const done = await quickAddTreatments(ids, qtyPerTooth) || [];
         // what went in is not ticked any more, so trying again does not add it twice
         wtPicked = wtPicked.filter(id => !done.some(t => t.id === id));
         done.forEach(t => {
@@ -342,6 +345,42 @@ document.addEventListener('click', function (e) {
         syncWorkTrayMore();
     }
 });
+// A right click (a long press on a phone) on a work, teeth picked: «چەند جار بۆ هەر ددانێک؟»
+// — two implants on one tooth go on as one line with quantity 2.
+function wtAskQuantity(chip) {
+    const teeth = (typeof bulkSelected !== 'undefined' && bulkSelected) ? bulkSelected : [];
+    if (!teeth.length || quickAddBusy) return;
+    const id = parseInt(chip.dataset.wt, 10);
+    const t = treatmentCatalog.find(x => x.id === id);
+    if (!t) return;
+    const where = teeth.length === 1 ? 'ددانی ' + palmerOf(teeth[0]) : teeth.length + ' ددان';
+    const raw = window.prompt('«' + t.name + '» چەند جار بۆ هەر ددانێک؟ (' + where + ')\nنموونە: ٢ بۆ دوو برغوی ئیمپلانت لەسەر یەک ددان', '2');
+    if (raw === null) return;
+    const qty = parseInt(String(raw).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)), 10);
+    if (!(qty >= 1 && qty <= 20)) { toast('warning', 'ژمارەیەک لە ١ تا ٢٠ بنووسە'); return; }
+    if (!wtPicked.includes(id)) wtPicked.push(id);
+    renderWorkBasket();
+    workTrayAddPicked(qty);
+}
+document.addEventListener('contextmenu', function (e) {
+    const chip = e.target.closest('#workTray .wt-chip');
+    if (!chip) return;
+    e.preventDefault();
+    wtAskQuantity(chip);
+});
+(function () {
+    // a long press (a phone has no right click)
+    let timer = null, pressed = null;
+    document.addEventListener('touchstart', function (e) {
+        const chip = e.target.closest('#workTray .wt-chip');
+        if (!chip) return;
+        pressed = chip;
+        timer = setTimeout(function () { timer = null; wtAskQuantity(chip); }, 600);
+    }, {passive: true});
+    ['touchend', 'touchmove', 'touchcancel'].forEach(function (ev) {
+        document.addEventListener(ev, function () { if (timer) { clearTimeout(timer); timer = null; } pressed = null; }, {passive: true});
+    });
+})();
 document.addEventListener('animationend', function (e) {
     if (!e.target || !e.target.classList) return;
     if (e.target.id === 'workTray') e.target.classList.remove('is-nudge');

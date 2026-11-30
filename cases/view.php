@@ -10956,8 +10956,13 @@ function openQuickTeethAdd() {
     openTreatmentPicker();
     setQuickToothMode(bulkSelected.slice());
 }
-/** Every picked treatment onto every selected tooth, one request a treatment. */
-async function quickAddTreatments(ids) {
+/**
+ * Every picked treatment onto every selected tooth, one request a treatment.
+ * $qtyPerTooth: how many of each on each tooth (2 — two implants on one tooth);
+ * the bulk action takes the group's total, which it splits a tooth each.
+ */
+async function quickAddTreatments(ids, qtyPerTooth = 1) {
+    qtyPerTooth = Math.max(1, parseInt(qtyPerTooth, 10) || 1);
     const list = ids.map(id => treatmentCatalog.find(x => x.id === id)).filter(Boolean);
     if (!list.length || quickAddBusy || !tpQuickTeeth || !tpQuickTeeth.length) return;
     quickAddBusy = true;
@@ -10973,12 +10978,12 @@ async function quickAddTreatments(ids) {
             if (teeth.length === 1) {
                 fd.set('action', 'add_treatment');
                 fd.set('tooth_number', teeth[0]);
-                fd.set('quantity', '1');
+                fd.set('quantity', String(qtyPerTooth));
             } else {
-                // all-or-nothing on the server; the quantity is the group's (1 a tooth)
+                // all-or-nothing on the server; the quantity is the group's (qtyPerTooth a tooth)
                 fd.set('action', 'add_treatment_bulk');
                 fd.set('tooth_numbers', JSON.stringify(teeth));
-                fd.set('quantity', String(teeth.length));
+                fd.set('quantity', String(teeth.length * qtyPerTooth));
             }
             fd.set('treatment_id', t.id);
             fd.set('treatment_name', t.name);
@@ -10999,6 +11004,7 @@ async function quickAddTreatments(ids) {
             closeTreatmentPicker();
             clearBulkSelection();
             toast('success', (done.length === 1 ? done[0].name : done.length + ' چارەسەر')
+                + (qtyPerTooth > 1 ? ' ×' + qtyPerTooth : '')
                 + (teeth.length === 1 ? ' بۆ ددان ' + palmerOf(teeth[0]) : ' بۆ ' + teeth.length + ' ددان') + ' زیادکرا');
         } else {
             // what went in is not picked any more, so trying again does not add it twice

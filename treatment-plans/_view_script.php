@@ -968,7 +968,9 @@ window.openQuickTeethAdd = function () {
     setQuickToothMode(bulkSelected.slice());
 };
 /** Every picked treatment onto every selected tooth, one request a treatment (each all-or-nothing). */
-async function quickAddTreatments(ids) {
+/** $qtyPerTooth: how many of each work on each tooth (2 — two implants on one tooth). */
+async function quickAddTreatments(ids, qtyPerTooth = 1) {
+    qtyPerTooth = Math.max(1, parseInt(qtyPerTooth, 10) || 1);
     const list = ids.map(id => treatmentCatalog.find(x => x.id === id)).filter(Boolean);
     if (!list.length || quickAddBusy || !tpQuickTeeth || !tpQuickTeeth.length) return;
     quickAddBusy = true;
@@ -978,7 +980,7 @@ async function quickAddTreatments(ids) {
     document.getElementById('tpList')?.classList.add('is-busy');
     try {
         for (const t of list) {
-            const base = { plan_id: PLAN_ID, treatment_id: t.id, treatment_name: t.name, unit_price: t.price, discount: 0, quantity: 1 };
+            const base = { plan_id: PLAN_ID, treatment_id: t.id, treatment_name: t.name, unit_price: t.price, discount: 0, quantity: qtyPerTooth, quantity_per_tooth: qtyPerTooth };
             const res = await (teeth.length === 1
                 ? post('add_item', Object.assign({ tooth_number: teeth[0] }, base))
                 : post('add_items', Object.assign({ tooth_numbers: teeth }, base)));
