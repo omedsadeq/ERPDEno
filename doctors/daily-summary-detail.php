@@ -17,7 +17,7 @@ require_once __DIR__ . '/_daily_summary_data.php';
 header('Content-Type: application/json; charset=utf-8');
 
 $kind = (string)($_GET['kind'] ?? '');
-[$kindBase, $kindArg] = array_pad(explode(':', $kind, 2), 2, '');
+[$kindBase, $kindArg, $kindSub] = array_pad(explode(':', $kind, 3), 3, '');
 $scale = ((!$isAdminView || $dsAsDoctor) && $dsViewPct < 100) ? $dsViewPct / 100 : 1.0;
 $m = fn($v) => dsMoney((float)$v * $scale);
 $caseLink = fn($name, $caseId) => $caseId ? ['t' => (string)$name, 'href' => APP_URL . '/cases/view.php?id=' . (int)$caseId] : (string)$name;
@@ -144,27 +144,39 @@ switch ($kindBase) {
         break;
 
     case 'visits':
-        // each visit once, for the doctor who saw it (the visits report's rule)
+        // each visit once, for the doctor who saw it (the visits report's rule);
+        // a checkup card's list is filtered by the very rule that counted it
+        // (dh_visit_report_classify, includes/VisitReportMatrix.php)
+        require_once __DIR__ . '/../includes/VisitReportMatrix.php';
         $type = in_array($kindArg, ['checkup', 'treatment'], true) ? $kindArg : 'both';
-        $title = ['checkup' => 'پشکنینەکان', 'treatment' => 'سەردانی ئیش', 'both' => 'هەموو سەردانەکان'][$type];
+        $subs = ['requested' => 'داواکراو', 'reception' => 'پێدراو (گواستنەوەی پێشوازی)', 'other' => 'دیاریکردنی تر', 'new' => 'نوێ', 'old' => 'کۆن'];
+        $sub = isset($subs[$kindSub]) ? $kindSub : '';
+        $title = ['checkup' => 'پشکنینەکان', 'treatment' => 'سەردانی ئیش', 'both' => 'هەموو سەردانەکان'][$type]
+            . ($sub !== '' ? ' — ' . $subs[$sub] : '');
         $cols = [['t' => 'نەخۆش'], ['t' => 'بەروار', 'n' => true], ['t' => 'کات', 'n' => true], ['t' => 'جۆر'], ['t' => 'نوێ / کۆن'],
                  ['t' => 'چۆن هات'], ['t' => 'ئیش']];
+        $how = ['requested' => 'داواکراو', 'reception' => 'پێدراو (پێشوازی)', 'other' => 'دیاریکردنی تر', 'unassigned' => ''];
         if (!$visitsLinkBroken) {
             [$typeWhere, $typeParams] = dh_visit_report_type_where($type);
             $doctorSql = dh_visit_report_doctor_sql($type);
             foreach ($db->fetchAll(
                 "SELECT COALESCE(p.full_name, v.patient_name) AS name, v.visit_date, COALESCE(v.checkin_time, v.arrival_time, v.created_at) AS at,
-                        v.visit_type, v.patient_status, v.doctor_assignment_source, wt.work_name
+                        v.visit_type, v.patient_status, v.doctor_assignment_source, v.requested_doctor_id, v.assigned_doctor_id,
+                        v.receptionist_id, {$doctorSql} AS doctor_id, wt.work_name
                  FROM visits v
                  LEFT JOIN patients p ON p.id = v.patient_id
                  LEFT JOIN work_types wt ON wt.id = v.work_type_id
                  WHERE v.visit_date BETWEEN :f AND :t AND {$typeWhere} AND {$doctorSql} = :doc
                  ORDER BY v.visit_date DESC, at DESC",
                 ['f' => $from, 't' => $to, 'doc' => $docRowId] + $typeParams) as $r) {
+                $c = dh_visit_report_classify($r);
+                if ($sub !== '' && $c['allocation'] !== $sub && $c['status'] !== $sub) {
+                    continue;
+                }
                 $rows[] = [(string)$r['name'], (string)$r['visit_date'], $time($r['at']),
                     $r['visit_type'] === 'treatment' ? 'ئیش' : 'پشکنین',
-                    ['new' => 'نوێ', 'old' => 'کۆن'][(string)$r['patient_status']] ?? '',
-                    ['requested' => 'داواکراو', 'reception' => 'پێدراو (پێشوازی)'][(string)$r['doctor_assignment_source']] ?? '',
+                    ['new' => 'نوێ', 'old' => 'کۆن'][$c['status']] ?? '',
+                    $how[$c['allocation']] ?? '',
                     (string)($r['work_name'] ?? '')];
             }
         }
@@ -216,25 +228,35 @@ switch ($kindBase) {
         break;
 
     case 'treatment':
+        // the lines of this work in the period, each with its share of its receipt's
+        // money (ds_work_type_lines) — the same shares the table's row adds up
         $title = 'جۆری ئیش — ' . $kindArg;
-        $cols = [['t' => 'نەخۆش'], ['t' => 'بەروار', 'n' => true], ['t' => 'ددان'], ['t' => 'نرخ', 'n' => true, 'sum' => true],
-                 ['t' => 'وەرگیراو', 'n' => true, 'sum' => true]];
-        $lines = $db->fetchAll(
-            "SELECT p.full_name, ct.case_id, ct.tooth_number, ct.final_price, ct.invoice_id, COALESCE(ct.performed_date, ct.created_at) AS at
-             FROM case_treatments ct
-             JOIN cases c ON c.id = ct.case_id
-             JOIN patient_folders pf ON pf.id = c.folder_id
-             JOIN patients p ON p.id = pf.patient_id
-             WHERE pf.doctor_id = :uid AND ct.treatment_name = :n
-               AND DATE(COALESCE(ct.performed_date, ct.created_at)) BETWEEN :f AND :t
-               AND (ct.status IS NULL OR ct.status <> 'cancelled')
-             ORDER BY at DESC", $p + ['n' => $kindArg]);
-        $cover = ds_invoice_coverage($db, array_column($lines, 'invoice_id'));
-        foreach ($lines as $r) {
-            $rows[] = [$caseLink($r['full_name'], $r['case_id']), $date($r['at']), (string)$r['tooth_number'], $m($r['final_price']),
-                $m(ds_line_received((float)$r['final_price'], $cover[(int)$r['invoice_id']] ?? null))];
+        $cols = [['t' => 'نەخۆش'], ['t' => 'بەروار', 'n' => true], ['t' => 'پسووڵە'], ['t' => 'ددان'],
+                 ['t' => 'نرخ', 'n' => true, 'sum' => true], ['t' => 'داشکاندن', 'n' => true, 'sum' => true],
+                 ['t' => 'صافی', 'n' => true, 'sum' => true], ['t' => 'وەرگیراو', 'n' => true, 'sum' => true],
+                 ['t' => 'ماوە', 'n' => true, 'sum' => true]];
+        $lines = array_values(array_filter(ds_work_type_lines($db, $docUserId, $from, $to), fn($l) => $l['treatment_name'] === $kindArg));
+        $ids = array_values(array_unique(array_column($lines, 'invoice_id')));
+        $heads = [];
+        if ($ids) {
+            foreach ($db->fetchAll(
+                "SELECT ci.id, ci.invoice_no, ci.work_date, ci.case_id, pt.full_name
+                 FROM case_invoices ci
+                 JOIN cases c ON c.id = ci.case_id
+                 JOIN patient_folders pf ON pf.id = c.folder_id
+                 JOIN patients pt ON pt.id = pf.patient_id
+                 WHERE ci.id IN (" . implode(',', array_map('intval', $ids)) . ")"
+            ) as $h) {
+                $heads[(int)$h['id']] = $h;
+            }
         }
-        $note = 'وەرگیراو: بەشی ئەم ئیشە لەو پارەیەی تا ئێستا بۆ پسووڵەکەی هاتووە، بەپێی نرخەکەی.';
+        usort($lines, fn($a, $b) => [(string)($heads[$b['invoice_id']]['work_date'] ?? ''), $b['invoice_id']] <=> [(string)($heads[$a['invoice_id']]['work_date'] ?? ''), $a['invoice_id']]);
+        foreach ($lines as $l) {
+            $h = $heads[$l['invoice_id']] ?? [];
+            $rows[] = [$caseLink($h['full_name'] ?? '', $h['case_id'] ?? $l['case_id']), (string)($h['work_date'] ?? ''), (string)($h['invoice_no'] ?? ''),
+                (string)($l['tooth_number'] ?? ''), $m($l['gross']), $m($l['discount']), $m($l['net']), $m($l['paid']), $m($l['remaining'])];
+        }
+        $note = 'پارەی هەر وەسڵێک بەپێی نرخی ئیشەکانی دابەش کراوە: ئەم ئیشە بەشی خۆی لە داشکاندن و پارەی وەرگیراوی وەسڵەکەی وەردەگرێت.';
         break;
 
     case 'attendance':

@@ -122,18 +122,27 @@ $html .= '</table>
 // ── work types ──
 $html .= '<div class="sec-h">جۆری ئیشەکان (' . dsMoney($treatmentCount) . ')</div>
 <table class="tbl">
-    <thead><tr><th style="width:7mm;">#</th><th>جۆر</th><th class="n" style="width:22mm;">ژمارە</th><th class="n" style="width:35mm;">بڕ</th><th class="n" style="width:35mm;">وەرگیراو</th></tr></thead>
+    <thead><tr><th style="width:7mm;">#</th><th>جۆر</th><th class="n" style="width:13mm;">ژمارە</th><th class="n" style="width:25mm;">نرخ</th><th class="n" style="width:20mm;">داشکاندن</th><th class="n" style="width:25mm;">صافی</th><th class="n" style="width:25mm;">وەرگیراو</th><th class="n" style="width:25mm;">ماوە</th></tr></thead>
     <tbody>';
 if (!$topTreatments) {
-    $html .= '<tr><td colspan="5" class="empty">هیچ ئیشێک تۆمار نەکراوە</td></tr>';
+    $html .= '<tr><td colspan="8" class="empty">هیچ ئیشێک تۆمار نەکراوە</td></tr>';
 } else {
+    // each receipt's money shared over its lines by their prices: the columns add up to «پارە»
     foreach ($topTreatments as $i => $t) {
         $html .= '<tr><td class="i">' . ($i + 1) . '</td><td>' . dsEsc($t['treatment_name']) . '</td>'
             . '<td class="n">' . dsMoney($t['cnt']) . '</td><td class="n">' . dsMoney($t['amt']) . '</td>'
-            . '<td class="n pos">' . dsMoney($t['received'] ?? 0) . '</td></tr>';
+            . '<td class="n">' . ((float)$t['discount'] > 0.5 ? dsMoney($t['discount']) : '—') . '</td>'
+            . '<td class="n">' . dsMoney($t['net']) . '</td>'
+            . '<td class="n pos">' . dsMoney($t['received']) . '</td>'
+            . '<td class="n' . ((float)$t['remaining'] > 0.5 ? ' neg' : '') . '">' . dsMoney($t['remaining']) . '</td></tr>';
     }
     $html .= '<tr class="tot"><td></td><td>کۆ</td><td class="n">' . dsMoney($treatmentCount)
-        . '</td><td class="n">' . dsMoney($treatmentAmount) . '</td><td class="n pos">' . dsMoney($treatmentReceived ?? 0) . '</td></tr>';
+        . '</td><td class="n">' . dsMoney($treatmentAmount) . '</td><td class="n">' . dsMoney($treatmentDiscount) . '</td>'
+        . '<td class="n">' . dsMoney($treatmentNet) . '</td><td class="n pos">' . dsMoney($treatmentReceived) . '</td>'
+        . '<td class="n neg">' . dsMoney($treatmentRemaining) . '</td></tr>';
+    if ($treatmentPending > 0.5) {
+        $html .= '<tr><td colspan="8" style="font-size:7.5pt;color:#7a8b98;">لەوانە ' . dsMoney($treatmentPending) . ' وەرگیراوی چاوەڕوانی پەسەندکردنە (نە وەرگیراو نە ماوە).</td></tr>';
+    }
 }
 $html .= '</tbody></table>';
 

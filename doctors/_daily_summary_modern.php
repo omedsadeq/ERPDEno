@@ -55,6 +55,8 @@ $dsmChipColours = ['green', 'blue', 'purple', 'orange', 'teal', 'pink', 'indigo'
 .dsm-card[data-ds-detail],.dsm-chip[data-ds-detail]{transition:transform .15s ease,box-shadow .15s ease}
 .dsm-card[data-ds-detail]:hover,.dsm-chip[data-ds-detail]:hover{transform:translateY(-2px);box-shadow:0 2px 4px rgba(15,23,42,.08),0 10px 22px rgba(15,23,42,.1)}
 .dsm-chip .dsm-rcv{color:#15803d;font-weight:700}
+.dsm-chip .dsm-rem{color:#b45309;font-weight:700}
+.dsm-chip small{white-space:normal;text-align:right;direction:rtl}
 .dsm-pat{background:#fff;border-radius:14px;box-shadow:0 1px 3px rgba(15,23,42,.08);overflow:hidden}
 .dsm-pat summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:11px 14px;font-weight:700;color:#0b5f8a}
 .dsm-pat summary::-webkit-details-marker{display:none}
@@ -71,7 +73,7 @@ $dsmChipColours = ['green', 'blue', 'purple', 'orange', 'teal', 'pink', 'indigo'
 .c-green{--c:var(--green);--t:var(--green-t)}.c-orange{--c:var(--orange);--t:var(--orange-t)}.c-red{--c:var(--red);--t:var(--red-t)}
 .c-teal{--c:var(--teal);--t:var(--teal-t)}.c-indigo{--c:var(--indigo);--t:var(--indigo-t)}.c-slate{--c:var(--slate);--t:var(--slate-t)}
 
-.dsm-chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.dsm-chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
 .dsm-chip{--c:var(--slate);--t:var(--slate-t);display:flex;align-items:center;gap:10px;background:#fff;border:1.5px solid var(--c);
      border-color:color-mix(in srgb,var(--c) 45%,#fff);border-radius:12px;padding:9px 11px;min-width:0}
 .dsm-chip .dsm-ic{width:38px;height:38px;flex:none}
@@ -123,7 +125,7 @@ $dsmChipColours = ['green', 'blue', 'purple', 'orange', 'teal', 'pink', 'indigo'
     </section>
 
     <section class="dsm-sec">
-        <h2><i class="fas fa-folder-open"></i> جۆری ئیشەکان <small><?= dsMoney($treatmentCount) ?> ئیش · <?= dsMoney($treatmentAmount) ?> · وەرگیراو <?= dsMoney($treatmentReceived ?? 0) ?></small></h2>
+        <h2><i class="fas fa-folder-open"></i> جۆری ئیشەکان <small><?= dsMoney($treatmentCount) ?> ئیش · صافی <?= dsMoney($treatmentNet) ?> · وەرگیراو <?= dsMoney($treatmentReceived) ?> · ماوە <?= dsMoney($treatmentRemaining) ?></small></h2>
         <?php if (!$topTreatments): ?>
             <div class="dsm-empty">هیچ ئیشێک تۆمار نەکراوە</div>
         <?php else: ?>
@@ -134,7 +136,7 @@ $dsmChipColours = ['green', 'blue', 'purple', 'orange', 'teal', 'pink', 'indigo'
                 <div>
                     <b><?= dsMoney($t['cnt']) ?></b>
                     <span title="<?= dsEsc($t['treatment_name']) ?>"><?= dsEsc($t['treatment_name']) ?></span>
-                    <small><?= dsMoney($t['amt']) ?> · <span class="dsm-rcv">وەرگیراو <?= dsMoney($t['received'] ?? 0) ?></span></small>
+                    <small>صافی <?= dsMoney($t['net']) ?> · <span class="dsm-rcv">وەرگیراو <?= dsMoney($t['received']) ?></span> · <span class="dsm-rem">ماوە <?= dsMoney($t['remaining']) ?></span></small>
                 </div>
             </div>
             <?php endforeach; ?>

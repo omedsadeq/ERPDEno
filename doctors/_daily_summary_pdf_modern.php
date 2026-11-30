@@ -113,7 +113,7 @@ $html .= $dsmSection('fa-x-ray', 'ناردن بۆ ئێکسڕەی', 'داهاتە
     . $dsmSection('fa-pills', 'ناردن بۆ دەرمانخانە', 'داهاتەکەی هی سەنتەرە') . $dsmGrid($dsPharmacyRows);
 
 // ── work types as chips, five to a row ──
-$html .= $dsmSection('fa-folder-open', 'جۆری ئیشەکان', dsMoney($treatmentCount) . ' ئیش · ' . dsMoney($treatmentAmount) . ' · وەرگیراو ' . dsMoney($treatmentReceived ?? 0));
+$html .= $dsmSection('fa-folder-open', 'جۆری ئیشەکان', dsMoney($treatmentCount) . ' ئیش · صافی ' . dsMoney($treatmentNet) . ' · وەرگیراو ' . dsMoney($treatmentReceived) . ' · ماوە ' . dsMoney($treatmentRemaining));
 if (!$topTreatments) {
     $html .= '<div class="mn" style="text-align:center;padding:3mm;">هیچ ئیشێک تۆمار نەکراوە</div>';
 } else {
@@ -128,8 +128,10 @@ if (!$topTreatments) {
             $html .= '<td class="chip" width="20%" style="border-right:1.2mm solid ' . $c1 . ';padding:0.8mm 1.4mm;">'
                 . '<div style="font-size:7pt;color:#334155;"><span style="font-family:fa;color:' . $c1 . ';">&#x' . dechex(DSM_GLYPHS['fa-tooth']) . ';</span> '
                 . '<b style="font-size:8pt;color:#0f172a;">' . dsMoney($t['cnt']) . '</b> ' . dsEsc($t['treatment_name']) . '</div>'
-                . '<div style="font-size:6pt;color:#64748b;">بڕ <bdo dir="ltr">' . dsMoney($t['amt']) . '</bdo></div>'
-                . '<div style="font-size:6pt;color:#15803d;font-weight:bold;">وەرگیراو <bdo dir="ltr">' . dsMoney($t['received'] ?? 0) . '</bdo></div>'
+                . '<div style="font-size:6pt;color:#64748b;">صافی <bdo dir="ltr">' . dsMoney($t['net']) . '</bdo>'
+                    . ((float)$t['discount'] > 0.5 ? ' (داشکاندن <bdo dir="ltr">' . dsMoney($t['discount']) . '</bdo>)' : '') . '</div>'
+                . '<div style="font-size:6pt;"><span style="color:#15803d;font-weight:bold;">وەرگیراو <bdo dir="ltr">' . dsMoney($t['received']) . '</bdo></span>'
+                    . ' · <span style="color:#b45309;font-weight:bold;">ماوە <bdo dir="ltr">' . dsMoney($t['remaining']) . '</bdo></span></div>'
                 . '</td>';
         }
         for ($k = count($line); $k < 5; $k++) {

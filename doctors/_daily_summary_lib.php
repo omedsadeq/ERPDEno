@@ -439,36 +439,20 @@ function ds_compute_range(Database $db, int $docUserId, string $from, string $to
         ['uid' => $docUserId, 'f' => $from, 't' => $to]
     )['n'] ?? 0);
 
-    // ── Work types: treatments performed today ───────────────────────
-    $topTreatments = $db->fetchAll(
-        "SELECT ct.treatment_name, COUNT(*) AS cnt,
-                COALESCE(SUM(ct.final_price), 0) AS amt
-         FROM case_treatments ct
-         JOIN cases c ON c.id = ct.case_id
-         JOIN patient_folders pf ON pf.id = c.folder_id
-         WHERE pf.doctor_id = :uid
-           AND DATE(COALESCE(ct.performed_date, ct.created_at)) BETWEEN :f AND :t
-           AND (ct.status IS NULL OR ct.status <> 'cancelled')
-         GROUP BY ct.treatment_name
-         ORDER BY cnt DESC, amt DESC",
-        ['uid' => $docUserId, 'f' => $from, 't' => $to]
-    );
-    $treatmentCount = 0;
-    $treatmentAmount = 0.0;
-    foreach ($topTreatments as $t) {
-        $treatmentCount += (int)$t['cnt'];
-        $treatmentAmount += (float)$t['amt'];
-    }
-    // وەرگیراو for each work: its receipt's money so far, shared over the
-    // receipt's lines by their price (ds_treatment_received).
-    $treatmentReceived = 0.0;
-    if ($withPatients && $topTreatments) {
-        $received = ds_treatment_received($db, $docUserId, $from, $to);
-        foreach ($topTreatments as $i => $t) {
-            $topTreatments[$i]['received'] = $received[$t['treatment_name']] ?? 0.0;
-            $treatmentReceived += $topTreatments[$i]['received'];
-        }
-    }
+    // ── Work types: the period's receipts, line by line ──────────────
+    // The same receipts the money above is made of, each shared over its
+    // lines by their prices (ds_work_type_lines), so the table's columns add
+    // up to the figures above — نرخ, داشکاندن, صافی, وەرگیراو, ماوە.
+    $workLines = ds_work_type_lines($db, $docUserId, $from, $to);
+    $workTypes = ds_work_types($workLines);
+    $topTreatments = $workTypes['rows'];
+    $treatmentCount = $workTypes['total']['cnt'];
+    $treatmentAmount = $workTypes['total']['amt'];
+    $treatmentDiscount = $workTypes['total']['discount'];
+    $treatmentNet = $workTypes['total']['net'];
+    $treatmentReceived = $workTypes['total']['received'];
+    $treatmentPending = $workTypes['total']['pending'];
+    $treatmentRemaining = $workTypes['total']['remaining'];
 
     // ── Attendance and time ──────────────────────────────────────────
     // Real clock-in/out (doctor_attendance), never backdated. One row per
@@ -631,7 +615,11 @@ function ds_compute_range(Database $db, int $docUserId, string $from, string $to
         'topTreatments'     => $topTreatments,
         'treatmentCount'    => $treatmentCount,
         'treatmentAmount'   => $treatmentAmount,
+        'treatmentDiscount' => $treatmentDiscount,
+        'treatmentNet'      => $treatmentNet,
         'treatmentReceived' => $treatmentReceived,
+        'treatmentPending'  => $treatmentPending,
+        'treatmentRemaining' => $treatmentRemaining,
         'attendance'        => $attendance,
         'attendanceDays'    => $attendanceDays,
         'attendanceMinutes' => $attendanceMinutes,
@@ -693,35 +681,174 @@ function ds_invoice_coverage(Database $db, array $invoiceIds): array
     return $out;
 }
 
-/** A treatment line's part of its receipt's money: by its price, out of the receipt's total. */
-function ds_line_received(float $price, ?array $coverage): float
+/** The work type of a receipt that has no lines: its money still counts. */
+const DS_NO_WORK_LABEL = 'وەسڵ بێ ئیشی تۆمارکراو';
+
+/**
+ * جۆری ئیشەکان — the period's work with its money, line by line.
+ *
+ * The receipts are the period's (work_date in it), the very set the figures
+ * at the top are made of, and each receipt's money is shared over its lines
+ * by the lines' prices: a 25,000 line on a 50,000 receipt carries half of
+ * its discount, half of what came in and half of what is left. A receipt
+ * without lines keeps its money under DS_NO_WORK_LABEL, so nothing is lost.
+ * The shares are to the hundredth, the rounding rest on the receipt's
+ * largest line, so a receipt's lines add up to the receipt exactly — and the
+ * table's columns to the top: نرخ = کۆی گشتی پارە, داشکاندن = بڕی داشکێنراو,
+ * صافی = ماوەی دوای داشکێنراو, وەرگیراو = بڕی وەرگیراو, چاوەڕوانی پەسەندکردن,
+ * ماوە = بڕی ماوە.
+ *
+ * وەرگیراو is the period's cash for that receipt, as ds_compute_range counts
+ * it: the chair money once the receipt is approved, and the approved payments
+ * of the period allocated to it (a payment counts under the folder's doctor,
+ * the chair money under the receipt's — the two are kept apart here too).
+ *
+ * Each line: line_id (null for a receipt without lines), invoice_id, case_id,
+ * treatment_name, tooth_number, qty, gross, discount, net, paid, pending,
+ * remaining, counted (a line of this doctor's own receipt).
+ */
+function ds_work_type_lines(Database $db, int $docUserId, string $from, string $to): array
 {
-    if (!$coverage || $coverage['total'] <= 0) {
-        return 0.0;
+    // this doctor's receipts of the period (the chair money's rule)
+    $invoices = [];
+    foreach ($db->fetchAll(
+        "SELECT ci.id, ci.case_id, ci.total_amount, ci.discount_amount, ci.accounting_status, ci.draft_received_amount
+         FROM case_invoices ci
+         JOIN cases c ON c.id = ci.case_id
+         JOIN patient_folders pf ON pf.id = c.folder_id
+         WHERE ci.work_date BETWEEN :f AND :t AND ci.accounting_status <> 'cancelled'
+           AND COALESCE(ci.doctor_id, pf.doctor_id) = :uid",
+        ['f' => $from, 't' => $to, 'uid' => $docUserId]
+    ) as $r) {
+        $approved = $r['accounting_status'] === 'approved';
+        $invoices[(int)$r['id']] = [
+            'case_id' => (int)$r['case_id'], 'mine' => true,
+            'gross' => (float)$r['total_amount'], 'discount' => (float)$r['discount_amount'],
+            'paid' => $approved ? (float)$r['draft_received_amount'] : 0.0,
+            'pending' => $approved ? 0.0 : (float)$r['draft_received_amount'],
+        ];
     }
-    return $coverage['covered'] * min(1, max(0, $price) / $coverage['total']);
+    // the period's payments on the period's receipts (the payments' rule: the folder's doctor)
+    foreach ($db->fetchAll(
+        "SELECT pa.invoice_id, ci.case_id, COALESCE(SUM(pa.allocated_amount), 0) AS paid
+         FROM payments p
+         JOIN cases c ON c.id = p.case_id
+         JOIN patient_folders pf ON pf.id = c.folder_id
+         JOIN payment_allocations pa ON pa.payment_id = p.id
+         JOIN case_invoices ci ON ci.id = pa.invoice_id
+         WHERE p.status = 'approved' AND DATE(p.payment_date) BETWEEN :f1 AND :t1
+           AND pf.doctor_id = :uid AND ci.work_date BETWEEN :f2 AND :t2
+         GROUP BY pa.invoice_id, ci.case_id",
+        ['f1' => $from, 't1' => $to, 'uid' => $docUserId, 'f2' => $from, 't2' => $to]
+    ) as $r) {
+        $id = (int)$r['invoice_id'];
+        if (!isset($invoices[$id])) {
+            // billed under another doctor, paid under this one: the cash counts here, the work does not
+            $invoices[$id] = ['case_id' => (int)$r['case_id'], 'mine' => false, 'gross' => 0.0, 'discount' => 0.0, 'paid' => 0.0, 'pending' => 0.0];
+        }
+        $invoices[$id]['paid'] += (float)$r['paid'];
+    }
+    if (!$invoices) {
+        return [];
+    }
+
+    // the lines, by receipt
+    $byInvoice = array_fill_keys(array_keys($invoices), []);
+    $in = implode(',', array_keys($invoices));
+    foreach ($db->fetchAll(
+        "SELECT ct.id, ct.invoice_id, ct.treatment_name, ct.tooth_number, ct.quantity, ct.final_price
+         FROM case_treatments ct
+         WHERE ct.invoice_id IN ({$in}) AND (ct.status IS NULL OR ct.status <> 'cancelled')
+         ORDER BY ct.id"
+    ) as $l) {
+        $byInvoice[(int)$l['invoice_id']][] = $l;
+    }
+
+    // $amount shared by $weights (they add up to 1): to the hundredth, the rest on the largest
+    $share = static function (float $amount, array $weights): array {
+        $out = [];
+        $sum = 0.0;
+        $big = null;
+        foreach ($weights as $k => $w) {
+            $out[$k] = round($amount * $w, 2);
+            $sum += $out[$k];
+            if ($big === null || $w > $weights[$big]) {
+                $big = $k;
+            }
+        }
+        if ($big !== null) {
+            $out[$big] = round($out[$big] + ($amount - $sum), 2);
+        }
+        return $out;
+    };
+
+    $lines = [];
+    foreach ($invoices as $id => $inv) {
+        $rows = $byInvoice[$id];
+        if (!$rows) {
+            $rows = [['id' => null, 'treatment_name' => DS_NO_WORK_LABEL, 'tooth_number' => null, 'quantity' => 0, 'final_price' => 0]];
+        }
+        $prices = array_map(fn($l) => max(0, (float)$l['final_price']), $rows);
+        $total = array_sum($prices);
+        // a receipt whose lines have no price (or none at all): shared equally
+        $weights = $total > 0 ? array_map(fn($p) => $p / $total, $prices) : array_fill(0, count($rows), 1 / count($rows));
+        $cols = [];
+        foreach (['gross', 'discount', 'paid', 'pending'] as $col) {
+            $cols[$col] = $share($inv[$col], $weights);
+        }
+        foreach ($rows as $i => $l) {
+            $net = round($cols['gross'][$i] - $cols['discount'][$i], 2);
+            $lines[] = [
+                'line_id' => $l['id'] !== null ? (int)$l['id'] : null,
+                'invoice_id' => $id, 'case_id' => $inv['case_id'],
+                'treatment_name' => (string)$l['treatment_name'], 'tooth_number' => $l['tooth_number'],
+                'qty' => (int)$l['quantity'], 'counted' => $inv['mine'] && $l['id'] !== null,
+                'gross' => $cols['gross'][$i], 'discount' => $cols['discount'][$i], 'net' => $net,
+                'paid' => $cols['paid'][$i], 'pending' => $cols['pending'][$i],
+                'remaining' => round($net - $cols['paid'][$i] - $cols['pending'][$i], 2),
+            ];
+        }
+    }
+    return $lines;
 }
 
-/** وەرگیراو for each work type of the period: [treatment_name => amount]. */
-function ds_treatment_received(Database $db, int $docUserId, string $from, string $to): array
+/**
+ * The lines of ds_work_type_lines by work type, most done first:
+ * ['rows' => [[treatment_name, cnt, amt (نرخ), discount, net, received, pending, remaining] …],
+ *  'total' => the same keys summed]. A receipt without lines is its own row, last.
+ */
+function ds_work_types(array $lines): array
 {
-    $lines = $db->fetchAll(
-        "SELECT ct.treatment_name, ct.final_price, ct.invoice_id
-         FROM case_treatments ct
-         JOIN cases c ON c.id = ct.case_id
-         JOIN patient_folders pf ON pf.id = c.folder_id
-         WHERE pf.doctor_id = :uid
-           AND DATE(COALESCE(ct.performed_date, ct.created_at)) BETWEEN :f AND :t
-           AND (ct.status IS NULL OR ct.status <> 'cancelled')",
-        ['uid' => $docUserId, 'f' => $from, 't' => $to]
-    );
-    $coverage = ds_invoice_coverage($db, array_column($lines, 'invoice_id'));
-    $out = [];
+    $rows = [];
+    $zero = ['cnt' => 0, 'amt' => 0.0, 'discount' => 0.0, 'net' => 0.0, 'received' => 0.0, 'pending' => 0.0, 'remaining' => 0.0];
+    $total = $zero;
     foreach ($lines as $l) {
-        $out[$l['treatment_name']] = ($out[$l['treatment_name']] ?? 0.0)
-            + ds_line_received((float)$l['final_price'], $coverage[(int)$l['invoice_id']] ?? null);
+        $k = $l['treatment_name'];
+        if (!isset($rows[$k])) {
+            $rows[$k] = ['treatment_name' => $k] + $zero;
+        }
+        $rows[$k]['cnt'] += $l['counted'] ? 1 : 0;
+        $total['cnt'] += $l['counted'] ? 1 : 0;
+        foreach (['gross' => 'amt', 'discount' => 'discount', 'net' => 'net', 'paid' => 'received', 'pending' => 'pending', 'remaining' => 'remaining'] as $from => $to) {
+            $rows[$k][$to] += $l[$from];
+            $total[$to] += $l[$from];
+        }
     }
-    return $out;
+    foreach ($rows as $k => &$r) {
+        foreach (['amt', 'discount', 'net', 'received', 'pending', 'remaining'] as $c) {
+            $r[$c] = round($r[$c], 2);
+        }
+        // a receipt with no lines and no money (a blank one): nothing to show
+        if ($r['cnt'] === 0 && abs($r['amt']) < 0.005 && abs($r['received']) < 0.005 && abs($r['pending']) < 0.005) {
+            unset($rows[$k]);
+        }
+    }
+    unset($r);
+    foreach ($total as $c => $v) {
+        $total[$c] = is_float($v) ? round($v, 2) : $v;
+    }
+    uasort($rows, fn($a, $b) => [$b['treatment_name'] !== DS_NO_WORK_LABEL, $b['cnt'], $b['amt']] <=> [$a['treatment_name'] !== DS_NO_WORK_LABEL, $a['cnt'], $a['amt']]);
+    return ['rows' => array_values($rows), 'total' => $total];
 }
 
 /**
@@ -966,8 +1093,9 @@ function ds_detail_kind(string $label): ?string
         'پارەی گەڕاوەی قەرزی کۆن' => 'payments', 'کۆی نەقدی وەرگیراو' => 'payments',
         'خەرجی تاقیگە' => 'lab', 'خەرجی کۆگا' => 'store', 'خەرجی گشتی' => 'general',
         'کۆی گشتی سەردانیکەران' => 'visits', 'کۆی گشتی ئیش' => 'visits:treatment', 'کۆی گشتی پشکنین' => 'visits:checkup',
-        'پشکنینی داواکراو' => 'visits:checkup', 'پشکنینی دیاریکردنی تر' => 'visits:checkup',
-        'پشکنینی نوێ' => 'visits:checkup', 'پشکنینی کۆن' => 'visits:checkup',
+        // the checkup cards: each its own list, filtered as the visits report counts it
+        'پشکنینی داواکراو' => 'visits:checkup:requested', 'پشکنینی دیاریکردنی تر' => 'visits:checkup:other',
+        'پشکنینی نوێ' => 'visits:checkup:new', 'پشکنینی کۆن' => 'visits:checkup:old',
         'نەخۆشی نێردراو' => 'xray', 'کۆی داواکاری' => 'xray', 'پارەی وەرگیراوی ئێکسڕەی' => 'xray',
         'ڕەچەتەی نووسراو' => 'pharmacy', 'ڕەچەتەی فرۆشراو' => 'pharmacy', 'پارەی وەرگیراوی دەرمانخانە' => 'pharmacy',
         'کاتژمێری هاتن' => 'attendance', 'ڕۆژی هاتن' => 'attendance',
@@ -980,7 +1108,7 @@ function ds_detail_kind(string $label): ?string
         return 'xray:' . $label;
     }
     if (strpos($label, 'پشکنینی پێدراو') === 0) {
-        return 'visits:checkup';
+        return 'visits:checkup:reception';
     }
     if (strpos($label, 'ئامانەتی وەرگیراو') === 0) {
         return 'advances';
@@ -1043,7 +1171,8 @@ function ds_scale_money(array $ds, float $factor): array
               'oldDebtCollected', 'advanceCollected', 'labExpense', 'storeExpense', 'storeOnDoctor',
               'generalExpense', 'doctorExpenses', 'columnTotal', 'columnOnDoctor', 'columnCashOut', 'cashIn',
               'netAfterExpenses', 'netBeforeStore', 'doctorShare', 'centerShare', 'treatmentAmount',
-              'treatmentReceived', 'xrayReceived'] as $k) {
+              'treatmentDiscount', 'treatmentNet', 'treatmentReceived', 'treatmentPending', 'treatmentRemaining',
+              'xrayReceived'] as $k) {
         if (isset($ds[$k]) && is_numeric($ds[$k])) {
             $ds[$k] = (float)$ds[$k] * $factor;
         }
@@ -1057,9 +1186,10 @@ function ds_scale_money(array $ds, float $factor): array
         $ds['columnCharges'][$i]['amount'] = (float)($c['amount'] ?? 0) * $factor;
     }
     foreach ($ds['topTreatments'] ?? [] as $i => $t) {
-        $ds['topTreatments'][$i]['amt'] = (float)$t['amt'] * $factor;
-        if (isset($t['received'])) {
-            $ds['topTreatments'][$i]['received'] = (float)$t['received'] * $factor;
+        foreach (['amt', 'discount', 'net', 'received', 'pending', 'remaining'] as $k) {
+            if (isset($t[$k])) {
+                $ds['topTreatments'][$i][$k] = (float)$t[$k] * $factor;
+            }
         }
     }
     foreach (['billed', 'received'] as $k) {

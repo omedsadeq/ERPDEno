@@ -157,7 +157,8 @@ $dsPatients = function () use ($patientRows, $patientTotals) {
 
 .ds-grid{display:grid;gap:12px;margin-top:12px}
 .ds-grid.g3{grid-template-columns:repeat(3,1fr)}
-.ds-grid.g2{grid-template-columns:minmax(260px,1fr) 2fr;align-items:start}
+.ds-grid.g2{grid-template-columns:1fr}
+.ds-foot{padding:6px 11px;font-size:11.5px;color:#64748b;border-top:1px solid #eef2f5}
 .ds-card{border:1px solid #b9c6cf;background:#fff}
 .ds-card h2{margin:0;padding:7px 11px;background:#e6edf2;border-bottom:1px solid #b9c6cf;font-size:13px;color:#18364c;display:flex;justify-content:space-between;gap:8px}
 .ds-card h2 small{font-weight:400;color:#5a6e7d}
@@ -352,32 +353,43 @@ $dsPatients = function () use ($patientRows, $patientTotals) {
 
     <div class="ds-grid g2">
         <div class="ds-card">
-            <h2><span><i class="fas fa-tooth"></i> جۆری ئیشەکان</span><small><?= dsMoney($treatmentCount) ?></small></h2>
+            <h2><span><i class="fas fa-tooth"></i> جۆری ئیشەکان</span><small><?= dsMoney($treatmentCount) ?> ئیش · وەرگیراو <?= dsMoney($treatmentReceived) ?></small></h2>
+            <?php // each receipt's money shared over its lines by their prices (ds_work_type_lines): the columns add up to «پارە» ?>
+            <?php $dsShowPending = $treatmentPending > 0.5; ?>
             <div class="ds-scroll">
                 <table class="ds-tbl">
-                    <thead><tr><th class="i">#</th><th>جۆر</th><th>ژمارە</th><th>بڕ</th><th>وەرگیراو</th></tr></thead>
+                    <thead><tr><th class="i">#</th><th>جۆر</th><th>ژمارە</th><th>نرخ</th><th>داشکاندن</th><th>صافی</th><th>وەرگیراو</th><?= $dsShowPending ? '<th>چاوەڕوانی پەسەندکردن</th>' : '' ?><th>ماوە</th></tr></thead>
                     <tbody>
                     <?php if (!$topTreatments): ?>
-                        <tr><td colspan="5" class="empty">هیچ ئیشێک تۆمار نەکراوە</td></tr>
+                        <tr><td colspan="9" class="empty">هیچ ئیشێک تۆمار نەکراوە</td></tr>
                     <?php else: foreach ($topTreatments as $i => $t): ?>
                         <tr class="is-link" data-ds-detail="<?= dsEsc('treatment:' . $t['treatment_name']) ?>" tabindex="0" title="کلیک بکە بۆ وردەکاری">
                             <td class="i"><?= $i + 1 ?></td>
                             <td><?= dsEsc($t['treatment_name']) ?></td>
                             <td class="n"><?= dsMoney($t['cnt']) ?></td>
                             <td class="n"><?= dsMoney($t['amt']) ?></td>
-                            <td class="n pos"><?= dsMoney($t['received'] ?? 0) ?></td>
+                            <td class="n"><?= (float)$t['discount'] > 0.5 ? dsMoney($t['discount']) : '—' ?></td>
+                            <td class="n"><?= dsMoney($t['net']) ?></td>
+                            <td class="n pos"><?= dsMoney($t['received']) ?></td>
+                            <?= $dsShowPending ? '<td class="n">' . dsMoney($t['pending']) . '</td>' : '' ?>
+                            <td class="n <?= (float)$t['remaining'] > 0.5 ? 'neg' : '' ?>"><?= dsMoney($t['remaining']) ?></td>
                         </tr>
                     <?php endforeach; ?>
                         <tr class="is-total">
                             <td></td><td>کۆ</td>
                             <td class="n"><?= dsMoney($treatmentCount) ?></td>
                             <td class="n"><?= dsMoney($treatmentAmount) ?></td>
-                            <td class="n pos"><?= dsMoney($treatmentReceived ?? 0) ?></td>
+                            <td class="n"><?= dsMoney($treatmentDiscount) ?></td>
+                            <td class="n"><?= dsMoney($treatmentNet) ?></td>
+                            <td class="n pos"><?= dsMoney($treatmentReceived) ?></td>
+                            <?= $dsShowPending ? '<td class="n">' . dsMoney($treatmentPending) . '</td>' : '' ?>
+                            <td class="n neg"><?= dsMoney($treatmentRemaining) ?></td>
                         </tr>
                     <?php endif; ?>
                     </tbody>
                 </table>
             </div>
+            <div class="ds-foot">پارەی هەر وەسڵێک بەپێی نرخی ئیشەکانی دابەش کراوە؛ کۆی ستوونەکان هەمان ژمارەکانی بەشی «پارە»ن: نرخ = کۆی گشتی پارە، وەرگیراو = بڕی وەرگیراو، ماوە = بڕی ماوە.</div>
         </div>
 
         <div class="ds-card">
