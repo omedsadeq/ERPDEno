@@ -156,7 +156,7 @@ if (in_array($currentPage, ['appointments', 'reception-call-lists', 'doctor-sche
     $activeSection = 'letters';
 } elseif ($currentDir === 'hr') {
     $activeSection = 'hr';
-} elseif ($currentDir === 'admin' && in_array($currentPage, ['users', 'treatments', 'inventory', 'reports', 'settings', 'pdf_settings', 'cancellation-reasons', 'xray-external-doctors', 'role-permissions', 'doctor-permissions', 'doctor-ledger'])) {
+} elseif ($currentDir === 'admin' && in_array($currentPage, ['users', 'treatments', 'inventory', 'reports', 'settings', 'pdf_settings', 'cancellation-reasons', 'xray-external-doctors', 'role-permissions', 'doctor-permissions', 'doctor-ledger', 'page-locks'])) {
     $activeSection = 'admin';
 }
 ?>
@@ -691,6 +691,12 @@ if (in_array($currentPage, ['appointments', 'reception-call-lists', 'doctor-sche
                 </a>
                 <?php endif; ?>
 
+                <?php if ($isAdmin): // پاسوۆردی پەڕەکان — the admin alone keeps them (admin/page-locks.php) ?>
+                <a href="<?= APP_URL ?>/admin/page-locks.php" class="nav-item <?= ($currentDir === 'admin' && $currentPage === 'page-locks') ? 'active' : '' ?>">
+                    <span class="nav-item-icon" style="color:#b45309;background:#fef3c7;"><i class="fas fa-key"></i></span>
+                    <span class="nav-item-text">پاسوۆردی پەڕەکان</span>
+                </a>
+                <?php endif; ?>
                 <?php if ($permission->can('page.backups')): ?>
                 <a href="<?= APP_URL ?>/admin/backups.php" class="nav-item <?= ($currentDir === 'admin' && $currentPage === 'backups') ? 'active' : '' ?>">
                     <span class="nav-item-icon icon-backup"><i class="fas fa-database"></i></span>

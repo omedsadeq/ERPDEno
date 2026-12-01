@@ -30,7 +30,7 @@ require_once __DIR__ . '/../classes/PageLock.php';
 if ($dsLockIsPost && isset($_POST['ds_lock'])) {
     Csrf::require();
     unset($_SESSION['ds_unlock']);
-    PageLock::lock('doctor_daily_summary');
+    PageLock::lock('doctors/daily-summary.php');
     header('Location: ' . $dsLockSelf);
     exit;
 }
@@ -38,7 +38,7 @@ if ($dsLockIsPost && isset($_POST['ds_lock'])) {
 // A page password the admin set (ڕێکخستنەکان › پاسوۆردی پەڕەکان) is asked
 // already in config.php (PageLock::enforce) and takes the place of the
 // own-password gate below.
-if (PageLock::hasPassword('doctor_daily_summary')) {
+if (PageLock::hasPassword('doctors/daily-summary.php')) {
     return;
 }
 $dsUnlock = $_SESSION['ds_unlock'] ?? null;

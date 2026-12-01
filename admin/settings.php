@@ -236,44 +236,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         }
         header('Location: ' . APP_URL . '/admin/settings.php?tab=doctor_income&saved=1');
         exit;
-    } elseif ($action === 'save_page_locks') {
-        // «پاسوۆردی پەڕەکان» — a password of its own for each chosen page
-        // (classes/PageLock.php): set or changed where one was typed, removed
-        // where ticked; the password itself is never logged or kept.
-        if (!$auth->isAdmin()) {
-            http_response_code(403);
-            exit('Forbidden');
-        }
-        require_once __DIR__ . '/../classes/PageLock.php';
-        $plErrors = [];
-        $plDone = 0;
-        foreach (PageLock::PAGES as $plKey => $plPage) {
-            $plNew = (string)($_POST['page_lock'][$plKey] ?? '');
-            if (!empty($_POST['page_lock_remove'][$plKey])) {
-                if (PageLock::hasPassword($plKey)) {
-                    PageLock::removePassword($plKey);
-                    AuditLog::log('page_lock_removed', 'settings', null, ['page' => $plKey], null);
-                    $plDone++;
-                }
-            } elseif ($plNew !== '') {
-                try {
-                    $plHad = PageLock::hasPassword($plKey);
-                    PageLock::setPassword($plKey, $plNew);
-                    AuditLog::log($plHad ? 'page_lock_changed' : 'page_lock_set', 'settings', null, null, ['page' => $plKey]);
-                    $plDone++;
-                } catch (InvalidArgumentException $e) {
-                    $plErrors[] = $plPage['label'] . ': ' . $e->getMessage();
-                }
-            }
-        }
-        if (isset($_POST['page_lock_minutes']) && (int)$_POST['page_lock_minutes'] !== PageLock::minutes()) {
-            $plOld = PageLock::minutes();
-            PageLock::setMinutes((int)$_POST['page_lock_minutes']);
-            AuditLog::log('page_lock_minutes', 'settings', null, ['minutes' => $plOld], ['minutes' => PageLock::minutes()]);
-        }
-        $_SESSION['page_lock_flash'] = ['errors' => $plErrors, 'done' => $plDone];
-        header('Location: ' . APP_URL . '/admin/settings.php?tab=page_locks&saved=1');
-        exit;
     } elseif ($action === 'auto_approve_now') {
         // «ئێستا جێبەجێی بکە» — the nightly run, now, for everything sent so far.
         $autoResult = AutoApproval::run(date('Y-m-d H:i:s'), 'manual');
@@ -344,6 +306,11 @@ $treatments = $treatmentManager->getAll(false);
 $treatmentCategories = $treatmentManager->getCategories();
 
 $activeTab = $_GET['tab'] ?? 'general';
+// «پاسوۆردی پەڕەکان» is a page of its own now (admin/page-locks.php)
+if ($activeTab === 'page_locks') {
+    header('Location: ' . APP_URL . '/admin/page-locks.php');
+    exit;
+}
 
 // Usage per treatment decides delete (unused) vs deactivate-only (used).
 $treatmentUsage = $activeTab === 'treatments' ? $treatmentManager->getUsageCounts() : [];
@@ -775,9 +742,6 @@ require_once __DIR__ . '/../includes/header.php';
         <?php if ($auth->isAdmin()): ?>
         <button class="tab-settings <?= $activeTab === 'doctor_income' ? 'active' : '' ?>" onclick="location='?tab=doctor_income'">
             <i class="fas fa-user-secret"></i> داهاتی دکتۆر
-        </button>
-        <button class="tab-settings <?= $activeTab === 'page_locks' ? 'active' : '' ?>" onclick="location='?tab=page_locks'">
-            <i class="fas fa-key"></i> پاسوۆردی پەڕەکان
         </button>
         <?php endif; ?>
     </div>
@@ -1324,68 +1288,6 @@ require_once __DIR__ . '/../includes/header.php';
             <button type="submit" class="btn btn-primary">
                 <i class="fas fa-save"></i> پاشەکەوتکردن
             </button>
-        </form>
-    </div>
-    <?php endif; ?>
-
-    <!-- «پاسوۆردی پەڕەکان»: a password of its own for each chosen page (classes/PageLock.php) -->
-    <?php if ($activeTab === 'page_locks' && $auth->isAdmin()): ?>
-    <?php
-        require_once __DIR__ . '/../classes/PageLock.php';
-        $plFlash = $_SESSION['page_lock_flash'] ?? null;
-        unset($_SESSION['page_lock_flash']);
-    ?>
-    <style>
-    .pl-wrap{max-width:980px}
-    .pl-intro{background:#eef6ff;border:1px solid #bfdbfe;border-radius:12px;padding:12px 14px;font-size:13px;color:#1e3a8a;line-height:1.8;margin-bottom:14px}
-    .pl-intro b{color:#0b5f8a}
-    .pl-err{background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:9px 12px;color:#991b1b;font-size:13px;margin-bottom:12px}
-    .pl-min{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;font-size:13.5px;color:#334155}
-    .pl-min input{width:80px;height:36px;border:1.5px solid #cbd5e1;border-radius:9px;padding:4px 8px;font:inherit;text-align:center}
-    .pl-tbl{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden}
-    .pl-tbl th{background:#f1f5f9;color:#334155;font-size:12.5px;padding:9px 12px;text-align:right}
-    .pl-tbl td{padding:9px 12px;border-top:1px solid #eef2f5;font-size:13.5px;vertical-align:middle}
-    .pl-tbl tr.is-on td{background:#f0fdf4}
-    .pl-st{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
-    .pl-st.on{background:#dcfce7;color:#15803d}.pl-st.off{background:#f1f5f9;color:#64748b}
-    .pl-tbl input[type=password]{width:100%;max-width:240px;height:36px;border:1.5px solid #cbd5e1;border-radius:9px;padding:4px 10px;font:inherit;direction:ltr}
-    .pl-tbl input[type=password]:focus{outline:0;border-color:var(--win-accent,#0078d4);box-shadow:0 0 0 3px rgba(0,120,212,.15)}
-    .pl-tbl small{display:block;color:#64748b;font-size:11.5px;margin-top:2px}
-    .pl-rm{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#b91c1c;cursor:pointer;white-space:nowrap}
-    .pl-save{margin-top:14px;height:40px;border:0;border-radius:10px;background:var(--win-accent,#0078d4);color:#fff;font:inherit;font-size:14px;font-weight:700;padding:0 22px;cursor:pointer}
-    @media(max-width:640px){.pl-tbl th:nth-child(2),.pl-tbl td:nth-child(2){display:none}}
-    </style>
-    <div class="pl-wrap">
-        <div class="pl-intro">
-            <i class="fas fa-key"></i> بۆ هەر پەڕەیەکی خوارەوە دەتوانیت <b>پاسوۆردێکی تایبەت</b> دابنێیت. ئەو پەڕەیە بۆ هەموو کەسێک — بەڕێوەبەریش — تەنها دوای نووسینی ئەو پاسوۆردە دەکرێتەوە،
-            و جیاوازە لە پاسوۆردی چوونەژوورەوەی بەکارهێنەر. پاسوۆردەکە یەک جار دەنووسرێت و پەڕەکە ماوەیەک کراوە دەمێنێتەوە؛ دوای ئەو ماوەیە بێ بەکارهێنان دووبارە قفڵ دەبێت.
-            PDF و لیستەکانی هەر پەڕەیەک لەگەڵیدا قفڵ دەبن. پاسوۆردەکان لێرە ناپارێزرێن وەک خۆیان؛ بیریان مەکە، بەڵام ئەگەر بیرت چوو هەر لێرە دەتوانیت بیگۆڕیت یان لایبەیت.
-        </div>
-        <?php if ($plFlash && !empty($plFlash['errors'])): ?>
-        <div class="pl-err"><i class="fas fa-exclamation-circle"></i> <?= htmlspecialchars(implode(' — ', $plFlash['errors'])) ?></div>
-        <?php endif; ?>
-        <form method="POST" action="" autocomplete="off">
-            <?= Csrf::field() ?>
-            <input type="hidden" name="action" value="save_page_locks">
-            <div class="pl-min">
-                <i class="fas fa-clock" style="color:#0078d4"></i>
-                <label>دوای <input type="number" name="page_lock_minutes" min="1" max="720" value="<?= (int)PageLock::minutes() ?>"> خولەک بێ بەکارهێنان، پەڕە کراوەکە دووبارە قفڵ دەبێت</label>
-            </div>
-            <table class="pl-tbl">
-                <thead><tr><th>پەڕە</th><th>دۆخ</th><th>پاسوۆردی نوێ</th><th>لابردن</th></tr></thead>
-                <tbody>
-                <?php foreach (PageLock::PAGES as $plKey => $plPage): $plOn = PageLock::hasPassword($plKey); ?>
-                <tr class="<?= $plOn ? 'is-on' : '' ?>">
-                    <td><?= htmlspecialchars($plPage['label']) ?>
-                        <small><?= htmlspecialchars(implode('، ', array_map(fn($p) => basename($p), array_slice($plPage['paths'], 0, 3)))) ?><?= count($plPage['paths']) > 3 ? ' …' : '' ?></small></td>
-                    <td><?php if ($plOn): ?><span class="pl-st on"><i class="fas fa-lock"></i> پاسوۆردی هەیە</span><?php else: ?><span class="pl-st off"><i class="fas fa-lock-open"></i> بێ پاسوۆرد</span><?php endif; ?></td>
-                    <td><input type="password" name="page_lock[<?= $plKey ?>]" autocomplete="new-password" placeholder="<?= $plOn ? 'بۆ گۆڕین بینووسە' : 'پاسوۆرد دابنێ (لانیکەم ٤ پیت)' ?>"></td>
-                    <td><?php if ($plOn): ?><label class="pl-rm"><input type="checkbox" name="page_lock_remove[<?= $plKey ?>]" value="1"> لابردنی پاسوۆرد</label><?php else: ?>—<?php endif; ?></td>
-                </tr>
-                <?php endforeach; ?>
-                </tbody>
-            </table>
-            <button type="submit" class="pl-save"><i class="fas fa-save"></i> پاشەکەوتکردن</button>
         </form>
     </div>
     <?php endif; ?>
