@@ -1161,53 +1161,120 @@ function ds_view_percent_is_own(int $doctorUserId): bool
 }
 
 /**
- * Every amount of money in ds_compute_range()'s result times $factor; counts
- * and times stay as they are. All of it scales alike, so every total still
- * adds up.
+ * ڕێژەی پیشاندان — the step a doctor's scaled figure is shown in. Real cash
+ * comes in notes, so a 30% view never reads «5,318,775»: from 25,000 up the
+ * nearest 5,000, below that the nearest 1,000 (a 15,000 work is not rounded
+ * away to nothing); a figure that is there never becomes 0.
+ */
+const DS_VIEW_ROUND_BIG = 5000;
+const DS_VIEW_ROUND_SMALL = 1000;
+const DS_VIEW_ROUND_FROM = 25000;
+
+function ds_round_view(float $v): float
+{
+    if (abs($v) < 0.5) {
+        return 0.0;
+    }
+    $step = abs($v) >= DS_VIEW_ROUND_FROM ? DS_VIEW_ROUND_BIG : DS_VIEW_ROUND_SMALL;
+    $r = round($v / $step) * $step;
+    return $r == 0.0 ? ($v > 0 ? $step : -$step) : $r;
+}
+
+/**
+ * Every amount of money in ds_compute_range()'s result times $factor, each
+ * rounded as cash (ds_round_view); counts and times stay as they are. The
+ * parts are rounded and the totals re-made from them, so the sheet still
+ * adds up: کۆی گشتی = صافی + داشکاندن, کۆی نەقدی = وەرگیراو + قەرزی کۆن,
+ * ماوەی دوای خەرجی = نەقدی − خەرجی, پشکی سەنتەر = ماوە − پشکی دکتۆر, and the
+ * work-type columns equal the top (the rounding rest on the largest row).
  */
 function ds_scale_money(array $ds, float $factor): array
 {
-    foreach (['invoiceNet', 'invoiceDisc', 'grossBilled', 'treatmentCash', 'chairPending', 'newDebtToday',
-              'oldDebtCollected', 'advanceCollected', 'labExpense', 'storeExpense', 'storeOnDoctor',
-              'generalExpense', 'doctorExpenses', 'columnTotal', 'columnOnDoctor', 'columnCashOut', 'cashIn',
-              'netAfterExpenses', 'netBeforeStore', 'doctorShare', 'centerShare', 'treatmentAmount',
-              'treatmentDiscount', 'treatmentNet', 'treatmentReceived', 'treatmentPending', 'treatmentRemaining',
-              'xrayReceived'] as $k) {
+    $r = static fn($v) => ds_round_view((float)$v * $factor);
+    // the parts
+    foreach (['invoiceNet', 'invoiceDisc', 'treatmentCash', 'chairPending', 'oldDebtCollected', 'advanceCollected',
+              'labExpense', 'generalExpense', 'columnOnDoctor', 'columnCashOut', 'doctorShare'] as $k) {
         if (isset($ds[$k]) && is_numeric($ds[$k])) {
-            $ds[$k] = (float)$ds[$k] * $factor;
+            $ds[$k] = $r($ds[$k]);
         }
     }
     foreach (['storeByKind', 'storeOnDoctorByKind', 'xrayReceivedByType'] as $k) {
         foreach ($ds[$k] ?? [] as $kind => $v) {
-            $ds[$k][$kind] = (float)$v * $factor;
+            $ds[$k][$kind] = $r($v);
         }
     }
     foreach ($ds['columnCharges'] ?? [] as $i => $c) {
-        $ds['columnCharges'][$i]['amount'] = (float)($c['amount'] ?? 0) * $factor;
+        $ds['columnCharges'][$i]['amount'] = $r($c['amount'] ?? 0);
     }
-    foreach ($ds['topTreatments'] ?? [] as $i => $t) {
-        foreach (['amt', 'discount', 'net', 'received', 'pending', 'remaining'] as $k) {
-            if (isset($t[$k])) {
-                $ds['topTreatments'][$i][$k] = (float)$t[$k] * $factor;
+    // the totals, from the rounded parts
+    $ds['storeExpense'] = (float)array_sum($ds['storeByKind'] ?? []) ?: (isset($ds['storeExpense']) ? $r($ds['storeExpense']) : 0.0);
+    $ds['storeOnDoctor'] = (float)array_sum($ds['storeOnDoctorByKind'] ?? []) ?: (isset($ds['storeOnDoctor']) ? $r($ds['storeOnDoctor']) : 0.0);
+    $ds['xrayReceived'] = (float)array_sum($ds['xrayReceivedByType'] ?? []) ?: (isset($ds['xrayReceived']) ? $r($ds['xrayReceived']) : 0.0);
+    $ds['columnTotal'] = !empty($ds['columnCharges']) ? (float)array_sum(array_column($ds['columnCharges'], 'amount')) : (isset($ds['columnTotal']) ? $r($ds['columnTotal']) : 0.0);
+    $ds['grossBilled'] = ($ds['invoiceNet'] ?? 0) + ($ds['invoiceDisc'] ?? 0);
+    $ds['doctorExpenses'] = ($ds['labExpense'] ?? 0) + $ds['storeExpense'] + ($ds['generalExpense'] ?? 0) + $ds['columnTotal'];
+    $ds['cashIn'] = ($ds['treatmentCash'] ?? 0) + ($ds['oldDebtCollected'] ?? 0);
+    $ds['netAfterExpenses'] = $ds['cashIn'] - $ds['doctorExpenses'];
+    $ds['netBeforeStore'] = $ds['netAfterExpenses'] + $ds['storeExpense'];
+    $ds['newDebtToday'] = max(0, ($ds['invoiceNet'] ?? 0) - ($ds['treatmentCash'] ?? 0) - ($ds['chairPending'] ?? 0));
+    if (isset($ds['doctorShare']) && $ds['doctorShare'] !== null) {
+        $ds['centerShare'] = $ds['netAfterExpenses'] - $ds['doctorShare'];
+    }
+    // the work types: rows rounded, each column's rest on the largest row, so they still add up to the top
+    if (!empty($ds['topTreatments'])) {
+        $big = 0;
+        foreach ($ds['topTreatments'] as $i => $t) {
+            foreach (['amt', 'discount', 'received', 'pending'] as $k) {
+                $ds['topTreatments'][$i][$k] = $r($t[$k] ?? 0);
+            }
+            if (($ds['topTreatments'][$i]['amt']) > ($ds['topTreatments'][$big]['amt'])) {
+                $big = $i;
+            }
+        }
+        foreach (['amt' => 'grossBilled', 'discount' => 'invoiceDisc', 'received' => 'treatmentCash', 'pending' => 'chairPending'] as $k => $top) {
+            $diff = (float)($ds[$top] ?? 0) - (float)array_sum(array_column($ds['topTreatments'], $k));
+            if (abs($diff) >= 0.5) {
+                $ds['topTreatments'][$big][$k] += $diff;
+            }
+        }
+        foreach ($ds['topTreatments'] as $i => $t) {
+            $ds['topTreatments'][$i]['net'] = $t['amt'] - $t['discount'];
+            $ds['topTreatments'][$i]['remaining'] = $ds['topTreatments'][$i]['net'] - $t['received'] - $t['pending'];
+        }
+        $ds['treatmentAmount'] = (float)array_sum(array_column($ds['topTreatments'], 'amt'));
+        $ds['treatmentDiscount'] = (float)array_sum(array_column($ds['topTreatments'], 'discount'));
+        $ds['treatmentNet'] = (float)array_sum(array_column($ds['topTreatments'], 'net'));
+        $ds['treatmentReceived'] = (float)array_sum(array_column($ds['topTreatments'], 'received'));
+        $ds['treatmentPending'] = (float)array_sum(array_column($ds['topTreatments'], 'pending'));
+        $ds['treatmentRemaining'] = (float)array_sum(array_column($ds['topTreatments'], 'remaining'));
+    } else {
+        foreach (['treatmentAmount', 'treatmentDiscount', 'treatmentNet', 'treatmentReceived', 'treatmentPending', 'treatmentRemaining'] as $k) {
+            if (isset($ds[$k])) {
+                $ds[$k] = $r($ds[$k]);
             }
         }
     }
     foreach (['billed', 'received'] as $k) {
         if (isset($ds['pharmacy'][$k])) {
-            $ds['pharmacy'][$k] = (float)$ds['pharmacy'][$k] * $factor;
+            $ds['pharmacy'][$k] = $r($ds['pharmacy'][$k]);
         }
     }
-    foreach ($ds['patientRows'] ?? [] as $i => $r) {
-        foreach (['billed', 'chair', 'paid', 'received', 'left'] as $k) {
-            if (isset($r[$k])) {
-                $ds['patientRows'][$i][$k] = (float)$r[$k] * $factor;
-            }
-        }
+    // the patients: each row's parts rounded, its own sums re-made, the totals from the rows
+    $totals = ['billed' => 0.0, 'paid' => 0.0, 'left' => 0.0];
+    foreach ($ds['patientRows'] ?? [] as $i => $row) {
+        $row['billed'] = $r($row['billed'] ?? 0);
+        $row['chair'] = $r($row['chair'] ?? 0);
+        $row['paid'] = $r($row['paid'] ?? 0);
+        $row['received'] = $row['chair'] + $row['paid'];
+        $row['left'] = max(0, $row['billed'] - $row['received']);
+        $ds['patientRows'][$i] = $row;
+        $totals['billed'] += $row['billed'];
+        $totals['paid'] += $row['received'];
+        $totals['left'] += $row['left'];
     }
-    foreach (['billed', 'paid', 'left'] as $k) {
-        if (isset($ds['patientTotals'][$k])) {
-            $ds['patientTotals'][$k] = (float)$ds['patientTotals'][$k] * $factor;
-        }
+    if (isset($ds['patientTotals'])) {
+        $ds['patientTotals'] = !empty($ds['patientRows']) ? $totals
+            : ['billed' => $r($ds['patientTotals']['billed'] ?? 0), 'paid' => $r($ds['patientTotals']['paid'] ?? 0), 'left' => $r($ds['patientTotals']['left'] ?? 0)];
     }
     return $ds;
 }

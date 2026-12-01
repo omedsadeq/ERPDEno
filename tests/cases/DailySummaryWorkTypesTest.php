@@ -114,7 +114,23 @@ $t->assertTrue($byName($ds, 'WT cancelled') === null, 'a cancelled receipt is no
 $t->assertSame(3, $byName($ds, 'WT third')['cnt'], 'a cancelled line is not counted');
 $t->assertEqualsMoney($ds['treatmentCash'], $ds['treatmentReceived'], 'Σ وەرگیراو = بڕی وەرگیراو, still');
 
-// ── the view percentage scales the table too ──
-$half = ds_scale_money($ds, 0.5);
-$t->assertEqualsMoney($ds['treatmentReceived'] / 2, $half['treatmentReceived'], 'half: the total');
-$t->assertEqualsMoney($byName($ds, 'WT crown')['remaining'] / 2, $byName($half, 'WT crown')['remaining'], 'half: a row');
+// ── the view percentage: rounded like cash, and the sheet still adds up ──
+$t->assertEqualsMoney(5320000, ds_round_view(5318775), '5,318,775 → 5,320,000');
+$t->assertEqualsMoney(10000, ds_round_view(9550), '9,550 → 10,000 (below 25,000: the nearest 1,000)');
+$t->assertEqualsMoney(1000, ds_round_view(300), '300 → 1,000 (a figure that is there never becomes 0)');
+$t->assertEqualsMoney(0, ds_round_view(0), '0 stays 0');
+$t->assertEqualsMoney(-5320000, ds_round_view(-5318775), 'a loss rounds the same way');
+$third = ds_scale_money($ds, 0.3);
+foreach (['grossBilled', 'invoiceNet', 'treatmentCash', 'cashIn', 'netAfterExpenses', 'treatmentReceived'] as $k) {
+    $t->assertTrue(abs(fmod($third[$k], 1000)) < 0.01, "30%: $k is a round figure (" . $third[$k] . ')');
+}
+$t->assertEqualsMoney($third['invoiceNet'] + $third['invoiceDisc'], $third['grossBilled'], '30%: کۆی گشتی = صافی + داشکاندن');
+$t->assertEqualsMoney($third['treatmentCash'] + $third['oldDebtCollected'], $third['cashIn'], '30%: کۆی نەقدی = وەرگیراو + قەرزی کۆن');
+$t->assertEqualsMoney($third['cashIn'] - $third['doctorExpenses'], $third['netAfterExpenses'], '30%: ماوەی دوای خەرجی = نەقدی − خەرجی');
+$t->assertEqualsMoney($third['grossBilled'], $third['treatmentAmount'], '30%: Σ نرخ of the work types = کۆی گشتی');
+$t->assertEqualsMoney($third['treatmentCash'], $third['treatmentReceived'], '30%: Σ وەرگیراو of the work types = بڕی وەرگیراو');
+$t->assertEqualsMoney($third['treatmentReceived'], array_sum(array_column($third['topTreatments'], 'received')), '30%: the rows add up to their total');
+foreach ($third['topTreatments'] as $row) {
+    $t->assertEqualsMoney($row['amt'] - $row['discount'], $row['net'], '30%: a row\'s net = amt − discount (' . $row['treatment_name'] . ')');
+}
+$t->assertTrue($byName($third, 'WT crown')['received'] > 0, '30%: a small paid share is still shown, not rounded away');

@@ -19,7 +19,7 @@ header('Content-Type: application/json; charset=utf-8');
 $kind = (string)($_GET['kind'] ?? '');
 [$kindBase, $kindArg, $kindSub] = array_pad(explode(':', $kind, 3), 3, '');
 $scale = ((!$isAdminView || $dsAsDoctor) && $dsViewPct < 100) ? $dsViewPct / 100 : 1.0;
-$m = fn($v) => dsMoney((float)$v * $scale);
+$m = fn($v) => dsMoney($scale < 1 ? ds_round_view((float)$v * $scale) : (float)$v);
 $caseLink = fn($name, $caseId) => $caseId ? ['t' => (string)$name, 'href' => APP_URL . '/cases/view.php?id=' . (int)$caseId] : (string)$name;
 $time = fn($dt) => $dt ? date('H:i', strtotime($dt)) : '';
 $date = fn($dt) => $dt ? date('Y-m-d', strtotime($dt)) : '';
