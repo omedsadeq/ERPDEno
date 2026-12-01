@@ -77,9 +77,10 @@ $html = $css . '
         <div class="period">' . $periodHtml . ' · بەپێی ' . ($basis === 'money' ? 'بەرواری پارەدان' : 'بەرواری داواکاری') . '</div>
         ' . ($filterWords ? '<div class="filters">پاڵاوتن: ' . $pe(implode(' · ', $filterWords)) . '</div>' : '') . '
     </td>
-    <td style="width:48mm;text-align:left;" class="sub">
-        چاپکراوە لەلایەن ' . $pe($viewer['full_name'] ?? '') . '<br>' . $ltr(date('Y-m-d H:i')) . '<br>
-        ' . ($rowsMode === 'patient' ? 'هەر نەخۆشێک یەک ڕیز لە ڕۆژێکدا' : 'هەر داواکارییەک ڕیزێک') . '
+    <td style="width:48mm;text-align:left;direction:rtl;" class="sub">
+        <div style="direction:rtl;">چاپکراوە لەلایەن ' . $pe($viewer['full_name'] ?? '') . '</div>
+        <div>' . $ltr(date('Y-m-d H:i')) . '</div>
+        <div style="direction:rtl;">' . ($rowsMode === 'patient' ? 'هەر نەخۆشێک یەک ڕیز لە ڕۆژێکدا' : 'هەر داواکارییەک ڕیزێک') . '</div>
     </td>
 </tr></table>';
 
@@ -98,7 +99,7 @@ $cells = [
 ];
 $html .= '<table class="strip"><tr>';
 foreach ($cells as [$c, $v, $l, $s]) {
-    $html .= '<td style="border-top-color:' . $c . ';width:10%;"><div class="v">' . $ltr($v) . '</div><div class="l">' . $l . '</div><div class="s">' . $ltr($s) . '</div></td>';
+    $html .= '<td style="border-top-color:' . $c . ';width:10%;"><div class="v">' . $ltr($v) . '</div><div class="l">' . $l . '</div><div class="s">' . $s . '</div></td>';
 }
 $html .= '</tr></table>';
 
