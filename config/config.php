@@ -489,3 +489,12 @@ if (!defined('PERIOD_CLOSE_HANDLER')) {
             . '</div></body></html>';
     });
 }
+
+// ── پاسوۆردی پەڕەکان: a page the admin gave its own password opens only after
+// it (classes/PageLock.php) — checked here, before any page runs a line of its
+// own, so a locked page neither shows nor acts. Nothing for the login page,
+// the settings page or a script that is no such page.
+if (PHP_SAPI !== 'cli' && !empty($_SESSION['user_id'])) {
+    require_once __DIR__ . '/../classes/PageLock.php';
+    PageLock::enforce();
+}

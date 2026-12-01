@@ -26,13 +26,21 @@ $dsLockSelf = APP_URL . '/doctors/' . basename($_SERVER['SCRIPT_NAME'])
     . ($_GET ? '?' . http_build_query($_GET) : '');
 $dsLockIsPost = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST';
 
+require_once __DIR__ . '/../classes/PageLock.php';
 if ($dsLockIsPost && isset($_POST['ds_lock'])) {
     Csrf::require();
     unset($_SESSION['ds_unlock']);
+    PageLock::lock('doctor_daily_summary');
     header('Location: ' . $dsLockSelf);
     exit;
 }
 
+// A page password the admin set (ڕێکخستنەکان › پاسوۆردی پەڕەکان) is asked
+// already in config.php (PageLock::enforce) and takes the place of the
+// own-password gate below.
+if (PageLock::hasPassword('doctor_daily_summary')) {
+    return;
+}
 $dsUnlock = $_SESSION['ds_unlock'] ?? null;
 if (is_array($dsUnlock)
     && (int)($dsUnlock['user'] ?? 0) === $viewerUserId
