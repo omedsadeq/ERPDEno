@@ -4,6 +4,8 @@
  *   زانیاری        everything on record (pay only with hr.payroll.view)
  *   بەڵگەنامەکان   photo, ID cards, licences, contract … (hr.documents.view;
  *                  uploading and deleting need hr.documents.manage)
+ *   گرێبەستەکان    the contract in force and every one before it
+ *                  (hr.contracts.view; writing them needs hr.contracts.manage)
  *
  * The list's «پیشاندان» button opens it; «دەستکاری» goes to
  * hr/employee-edit.php.
@@ -11,6 +13,7 @@
 
 require_once __DIR__ . '/_bootstrap.php';
 require_once __DIR__ . '/_employee_ui.php';
+require_once __DIR__ . '/_contract_ui.php';
 hr_require('hr.employees.view');
 $hrNavPage = 'employees';
 
@@ -20,6 +23,8 @@ $canPay = hr_can('hr.payroll.view');
 $canReports = hr_can('hr.reports.view');
 $canDocsView = hr_can('hr.documents.view');
 $canDocsManage = hr_can('hr.documents.manage');
+$canContracts = hr_can('hr.contracts.view');
+$canContractsManage = hr_can('hr.contracts.manage');
 
 $id = (int)($_GET['id'] ?? 0);
 $found = $id > 0 ? (new HrAttendance())->employees(['status' => '', 'ids' => [$id]]) : [];
@@ -34,6 +39,9 @@ $docs = $canDocsView ? $docModel->forEmployee($id) : [];
 $photoId = $canDocsView ? ($docModel->photoIds()[$id] ?? null) : null;
 $expiredDocs = count(array_filter($docs, fn($d) => HrDocument::expiryState($d) === 'expired'));
 $soonDocs = count(array_filter($docs, fn($d) => HrDocument::expiryState($d) === 'soon'));
+$contracts = $canContracts ? (new HrContract())->forEmployee($id) : [];
+$curContract = HrContract::current($contracts);
+$curState = $curContract ? HrContract::state($curContract) : null;
 $pay = HrAttendance::pay($emp, 0);
 $isDoctor = $emp['employee_type'] === 'doctor';
 
@@ -49,7 +57,7 @@ $tenure = hr_emp_tenure($emp['hire_date'], $emp['end_date']);
 
 $pageTitle = $emp['full_name'];
 $pageActions = '<a class="btn btn-subtle" href="' . APP_URL . '/hr/employees.php"><i class="fas fa-arrow-right"></i> لیستی کارمەندان</a>';
-$customCSS = $hrBaseCss . $hrEmpCss;
+$customCSS = $hrBaseCss . $hrEmpCss . ($canContracts ? $gkCss : '');
 require_once __DIR__ . '/../includes/header.php';
 hr_flash_render();
 ?>
@@ -92,9 +100,23 @@ hr_flash_render();
         <span class="cnt <?= $expiredDocs ? 'warn' : '' ?>" title="<?= $expiredDocs ? $expiredDocs . ' بەسەرچووە' : '' ?>"><?= count($docs) ?></span>
     </button>
     <?php endif; ?>
+    <?php if ($canContracts): ?>
+    <button type="button" class="hr-tab" data-tab="contracts">
+        <i class="fas fa-file-signature"></i> گرێبەستەکان
+        <span class="cnt <?= in_array($curState, ['expiring', 'expired'], true) ? 'warn' : '' ?>" title="<?= $curState ? hr_esc(HrContract::STATES[$curState][0]) : '' ?>"><?= count($contracts) ?></span>
+    </button>
+    <?php endif; ?>
 </div>
 
 <div class="hr-tabpanel" id="tab-info">
+    <?php if (in_array($curState, ['expiring', 'expired'], true)): ?>
+    <div class="alert alert-warning" style="margin-bottom:14px">
+        <i class="fas fa-file-signature alert-icon"></i>
+        <?= $curState === 'expired' ? 'گرێبەستی کارکردنەکەی بەسەرچووە' : 'گرێبەستی کارکردنەکەی ' . HrContract::daysLeft($curContract) . ' ڕۆژی تر کۆتایی دێت' ?>
+        (<bdi dir="ltr"><?= hr_esc($curContract['end_date']) ?></bdi>)
+        — <a href="#contracts" onclick="hrShowTab('contracts', true); return false;">نوێکردنەوە</a>
+    </div>
+    <?php endif; ?>
     <?php if ($expiredDocs || $soonDocs): ?>
     <div class="alert alert-warning" style="margin-bottom:14px">
         <i class="fas fa-triangle-exclamation alert-icon"></i>
@@ -154,6 +176,12 @@ hr_flash_render();
 <?php if ($canDocsView): ?>
 <div class="hr-tabpanel" id="tab-docs">
     <?php hr_emp_docs_section($emp, $docs, $canDocsManage, 'view'); ?>
+</div>
+<?php endif; ?>
+
+<?php if ($canContracts): ?>
+<div class="hr-tabpanel" id="tab-contracts">
+    <?php gk_profile_section($emp, $contracts, $canContractsManage, $canPay); ?>
 </div>
 <?php endif; ?>
 

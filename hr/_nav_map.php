@@ -34,6 +34,7 @@ if (!function_exists('hr_nav_groups')) {
                     ['page' => 'employees', 'url' => 'employees.php', 'label' => 'کارمەندان', 'icon' => 'fa-id-card', 'can' => ['hr.employees.view']],
                     ['page' => 'sort-order', 'url' => 'sort-order.php', 'label' => 'ڕیزبەندی کارمەندان', 'icon' => 'fa-arrow-down-1-9', 'can' => ['hr.employees.manage']],
                     ['page' => 'device-users', 'url' => 'device-users.php', 'label' => 'بەکارهێنەرانی ئامێر', 'icon' => 'fa-users-viewfinder', 'can' => ['hr.employees.view']],
+                    ['page' => 'contracts', 'url' => 'contracts.php', 'label' => 'گرێبەستەکان', 'icon' => 'fa-file-signature', 'can' => ['hr.contracts.view']],
                 ],
             ],
             'attendance' => [
