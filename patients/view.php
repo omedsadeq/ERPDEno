@@ -177,6 +177,10 @@ foreach ($treatmentPlans as $tp) {
 // The debt is PatientDebt's (a doctor's own work only), with what it is made of.
 $patientDebt = PatientDebt::of((int)$patientId, $auth->isRestrictedDoctor() ? (int)$doctorId : null);
 $patientDebtParts = PatientDebt::partsText($patientDebt);
+require_once __DIR__ . '/../classes/DebtAlert.php';
+$patientDebtAlert = $patientDebt['total'] > 0 && DebtAlert::mayOpen()
+    ? (DebtAlert::forPatients([(int)$patientId], $auth->isRestrictedDoctor() ? (int)$doctorId : null)[(int)$patientId] ?? null)
+    : null;
 $statistics['xray_debt'] = $xrayDebt;
 $statistics['xray_paid'] = $xrayPaid;
 $statistics['total_debt'] = $patientDebt['total'];
@@ -2156,6 +2160,12 @@ require_once __DIR__ . '/../includes/case-button.php';
                         <small style="display: block; font-size: 10px; opacity: 0.8; margin-top: 2px;">(<?= $patientDebtParts ?>)</small>
                         <?php endif; ?>
                     </div>
+                    <?php if ($patientDebtAlert): ?>
+                    <button type="button" class="debt-chip is-<?= $patientDebtAlert['tone'] ?>" style="margin-top:6px;max-width:100%;padding:4px 10px;font-size:11px;line-height:1.6;white-space:normal;" onclick="openDebtWindow(<?= (int)$patientId ?>)"
+                            title="<?= htmlspecialchars(implode("\n", array_column($patientDebtAlert['lines'], 'text'))) ?>">
+                        <i class="fas fa-calendar-check"></i> <?= $patientDebtAlert['day'] ? 'ڕۆژی دانەوە: ' . date('Y/m/d', strtotime($patientDebtAlert['day'])) : 'ڕۆژی دانەوە دیاری بکە' ?>
+                    </button>
+                    <?php endif; ?>
                 </div>
             </div>
         </div>
@@ -3559,4 +3569,5 @@ document.addEventListener('DOMContentLoaded', function () {
 </script>
 <?php endif; ?>
 
+<?php if ($patientDebtAlert) include __DIR__ . '/../includes/debt_window.php'; ?>
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

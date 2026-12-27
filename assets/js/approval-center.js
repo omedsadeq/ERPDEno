@@ -392,7 +392,7 @@
                 payCell += '<div class="ac-promise" style="color:#7a4a12;"><i class="fas fa-history"></i> دراوی پێشوو (کۆن): ' + nf(r.prior_paid_amount) + '</div>';
             }
             if (r.intent === 'debt' && (r.promised_date || r.promised_amount !== null)) {
-                payCell += '<div class="ac-promise">📅 ' + esc(r.promised_date || '—')
+                payCell += '<div class="ac-promise">📅 ' + esc(r.promised_date || 'ڕۆژی دانەوە نییە')
                     + (r.promised_amount !== null && r.promised_amount !== undefined ? ' · ' + nf(r.promised_amount) : '') + '</div>';
             }
         } else if (r.kind === 'archwork') {
@@ -944,7 +944,7 @@
         if (intent && intent.payment_intent) {
             html += '<div class="ac-dsub-intent">مەبەست: ' + esc(INTENT_LABELS[intent.payment_intent] || intent.payment_intent);
             if (intent.payment_intent === 'debt') {
-                html += ' — چاوەڕوان: ' + esc(intent.promised_date || '—') + (intent.promised_amount !== null && intent.promised_amount !== undefined ? ' · ' + nf(intent.promised_amount) : '');
+                html += ' — ڕۆژی دانەوە: ' + esc(String(intent.promised_date || 'دیاری نەکراوە').replaceAll('-', '/')) + (intent.promised_amount !== null && intent.promised_amount !== undefined ? ' · ' + nf(intent.promised_amount) : '');
             }
             html += '</div>';
         }
@@ -1282,6 +1282,10 @@
                 html += '<div class="vt-total-row"><span class="ac-intent-hint">'
                     + 'ماوە هەیە — ناتوانرێت نەقد بێت</span></div>';
             }
+            // ڕۆژی دانەوە: when what is left will be paid. The call list follows it.
+            html += '<div class="vt-total-row" id="acPayDayRow"' + (cashBlocked && curIntent !== 'installment' ? '' : ' style="display:none;"') + '>'
+                + '<span class="vt-total-label">ڕۆژی دانەوە :</span>'
+                + '<span class="vt-total-box vt-disc-box"><input type="date" id="acPayDay" class="vt-disc-input" value="' + esc(inv.promised_date || '') + '"></span></div>';
         } else if (inv.payment_intent) {
             const labels = { cash: 'نەقد', debt: 'قەرز', installment: 'قیست' };
             html += '<div class="vt-total-row"><span class="vt-total-label">جۆری پارەدان :</span>'
@@ -1743,6 +1747,8 @@
         if (intentSel) {
             intentSel.addEventListener('change', () => saveSettlement({ payment_intent: intentSel.value }));
         }
+        const payDay = $('acPayDay');
+        if (payDay) payDay.addEventListener('change', () => saveSettlement({ promised_date: payDay.value }));
 
         recompute();
         return {

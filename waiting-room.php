@@ -12,6 +12,7 @@ require_once __DIR__ . '/classes/Notification.php';
 require_once __DIR__ . '/classes/VisitDoctorSync.php';
 require_once __DIR__ . '/classes/Settings.php';
 require_once __DIR__ . '/classes/Permission.php';
+require_once __DIR__ . '/classes/DebtAlert.php';
 
 $db = Database::getInstance();
 $auth = new Auth();
@@ -727,6 +728,26 @@ $sql .= " ORDER BY
     wr.check_in_time ASC";
 
 $waitingList = $db->fetchAll($sql, $params);
+
+// Who owes money, for whoever the admin lets know it (action.debt_alert): of the
+// patients at the clinic now, and of today's finished ones who may not have left.
+// A restricted doctor would see the debt on their own work only.
+$debtAlerts = [];
+if (DebtAlert::allowed()) {
+    $debtAlerts = DebtAlert::forPatients(
+        array_column(array_filter($waitingList, fn($w) => !in_array($w['status'], ['completed', 'rejected', 'cancelled', 'left'], true)
+            || substr((string)$w['check_in_time'], 0, 10) === date('Y-m-d')), 'patient_id'),
+        $auth->isRestrictedDoctor() ? (int)$currentUser['id'] : null
+    );
+}
+$debtorsHere = [];
+foreach ($waitingList as $w) {
+    if (isset($debtAlerts[$w['patient_id']]) && !in_array($w['status'], ['completed', 'rejected', 'cancelled', 'left'], true)) {
+        $debtorsHere[$w['patient_id']] = $debtAlerts[$w['patient_id']];
+    }
+}
+$debtToneOrder = ['late' => 0, 'today' => 1, 'open' => 2, 'agreed' => 3];
+uasort($debtorsHere, fn($a, $b) => [$debtToneOrder[$a['tone']], $b['debt']] <=> [$debtToneOrder[$b['tone']], $a['debt']]);
 
 // Separate by status for statistics — same doctor scope as the main list
 // (a doctor only ever counts their OWN patients)
@@ -2803,6 +2824,23 @@ $wrErrorMessage = $wrErrorMessages[$_GET['error'] ?? ''] ?? null;
     </div>
 </div>
 
+<?php if ($debtorsHere): ?>
+<!-- Who is here now and owes money: the best moment to ask for it -->
+<div class="wr-debtors">
+    <strong><i class="fas fa-hand-holding-usd"></i> <?= count($debtorsHere) ?> قەرزدار ئێستا لە کلینیکن، کۆی <?= number_format(array_sum(array_column($debtorsHere, 'debt'))) ?></strong>
+    <?php foreach ($debtorsHere as $debtor): ?>
+    <button type="button" class="debt-chip is-<?= $debtor['tone'] ?>" onclick="openDebtWindow(<?= $debtor['id'] ?>)"
+            title="<?= htmlspecialchars(implode("\n", array_column($debtor['lines'], 'text'))) ?>">
+        <?= htmlspecialchars($debtor['name']) ?> · <?= number_format($debtor['debt']) ?>
+    </button>
+    <?php endforeach; ?>
+</div>
+<style>
+.wr-debtors { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 12px; padding: 10px 14px; background: #fff; border: 1px solid #ecd9a8; border-radius: 10px; }
+.wr-debtors strong { font-size: 13px; color: #6b5200; margin-left: 6px; }
+</style>
+<?php endif; ?>
+
 <!-- Statistics Cards -->
 <div class="wr-stats-grid">
     <button type="button" class="wr-stat-card active <?= $selectedStatus === 'active' ? 'is-selected' : '' ?>" onclick="applyStatusFilter('active')">
@@ -3146,6 +3184,7 @@ $waitingTreatmentCount = count($waitingPatients) - $waitingCheckupCount;
                             <a href="<?= APP_URL ?>/patients/view.php?id=<?= $w['patient_id'] ?>" onclick="event.stopPropagation();">
                                 <?= htmlspecialchars($w['full_name']) ?>
                             </a>
+                            <?= DebtAlert::chip($debtAlerts[$w['patient_id']] ?? null) ?>
                             <?php if (($w['priority'] ?? 0) >= 2): ?>
                             <span class="wr-priority-badge high">فوری</span>
                             <?php elseif (($w['priority'] ?? 0) == 1): ?>
@@ -3299,6 +3338,7 @@ $waitingTreatmentCount = count($waitingPatients) - $waitingCheckupCount;
                             <a href="<?= APP_URL ?>/patients/view.php?id=<?= $w['patient_id'] ?>" onclick="event.stopPropagation();">
                                 <?= htmlspecialchars($w['full_name']) ?>
                             </a>
+                            <?= DebtAlert::chip($debtAlerts[$w['patient_id']] ?? null) ?>
                         </div>
                         <div class="wr-patient-meta">
                             <span><i class="fas fa-user-md"></i> <?= ($w['doctor_role'] ?? '') === 'xray_department' ? 'ئێکسڕەی — ' . htmlspecialchars($w['doctor_name']) : (!empty($w['doctor_name']) ? 'د. ' . htmlspecialchars($w['doctor_name']) : 'تەنها ئێکسڕەی') ?><?php $activeRoom = $w['room_name'] ?: $w['doctor_room']; if (!empty($activeRoom)): ?> <span style="background:#107C10;color:#fff;padding:1px 8px;border-radius:10px;font-size:11px;margin-right:4px;"><i class="fas fa-door-open"></i> ژوور <?= htmlspecialchars($activeRoom) ?></span><?php endif; ?></span>
@@ -3451,6 +3491,7 @@ $waitingTreatmentCount = count($waitingPatients) - $waitingCheckupCount;
                         <a href="<?= APP_URL ?>/patients/view.php?id=<?= $w['patient_id'] ?>" onclick="event.stopPropagation();">
                             <?= htmlspecialchars($w['full_name']) ?>
                         </a>
+                        <?= DebtAlert::chip($debtAlerts[$w['patient_id']] ?? null) ?>
                     </div>
                     <div class="wr-patient-meta">
                         <span><i class="fas fa-user-md"></i> <?= ($w['doctor_role'] ?? '') === 'xray_department' ? 'ئێکسڕەی — ' . htmlspecialchars($w['doctor_name']) : (!empty($w['doctor_name']) ? 'د. ' . htmlspecialchars($w['doctor_name']) : 'تەنها ئێکسڕەی') ?></span>
@@ -3568,6 +3609,7 @@ $waitingTreatmentCount = count($waitingPatients) - $waitingCheckupCount;
                         <a href="<?= APP_URL ?>/patients/view.php?id=<?= $w['patient_id'] ?>" onclick="event.stopPropagation();">
                             <?= htmlspecialchars($w['full_name']) ?>
                         </a>
+                        <?= DebtAlert::chip($debtAlerts[$w['patient_id']] ?? null) ?>
                         <?php if ($inRoom): ?>
                         <span class="wr-priority-badge high"><i class="fas fa-door-open"></i> لە ژوورەوەیە</span>
                         <?php else: ?>
@@ -3670,6 +3712,7 @@ $waitingTreatmentCount = count($waitingPatients) - $waitingCheckupCount;
                         <a href="<?= APP_URL ?>/patients/view.php?id=<?= $w['patient_id'] ?>" onclick="event.stopPropagation();">
                             <?= htmlspecialchars($w['full_name']) ?>
                         </a>
+                        <?= DebtAlert::chip($debtAlerts[$w['patient_id']] ?? null) ?>
                     </div>
                     <div class="wr-patient-meta">
                         <span><i class="fas fa-user-md"></i> <?= ($w['doctor_role'] ?? '') === 'xray_department' ? 'ئێکسڕەی — ' . htmlspecialchars($w['doctor_name']) : (!empty($w['doctor_name']) ? 'د. ' . htmlspecialchars($w['doctor_name']) : 'تەنها ئێکسڕەی') ?></span>
@@ -5636,4 +5679,5 @@ function wrOpenRx(btn) {
 }
 </script>
 <?php endif; ?>
+<?php if ($debtAlerts) include __DIR__ . '/includes/debt_window.php'; ?>
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

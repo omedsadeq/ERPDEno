@@ -71,8 +71,25 @@ if ($doctorName === null) {
     $doctorFilter = 0;
 }
 $debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter, (string)($_GET['work'] ?? ''));
-if ($dcDoctorId !== null || $doctorFilter) {
-    // One doctor's list: the figures on top are that list's, not the whole clinic's.
+$visitFilter = (string)($_GET['visit'] ?? '');
+if (isset(DebtCollection::VISIT_FILTERS[$visitFilter])) {
+    $debtors = array_values(array_filter($debtors, fn($d) => DebtCollection::visitMatches($d, $visitFilter)));
+}
+// «لیستی ئەمڕۆ» (or one reason of it) and «بەڵێنەکان» print as they are on the page
+$listTitle = DebtCollection::VISIT_FILTERS[$visitFilter] ?? '';
+if (($_GET['queue'] ?? '') === 'today') {
+    $reason = (string)($_GET['reason'] ?? '');
+    $reason = isset(DebtCollection::CALL_REASONS[$reason]) ? $reason : '';
+    $debtors = array_values(array_filter($debtors, fn($d) => $reason === '' ? DebtCollection::callPriority($d) > 0 : DebtCollection::callReason($d) === $reason));
+    usort($debtors, fn($a, $b) => [DebtCollection::callPriority($a), $b['total_debt']] <=> [DebtCollection::callPriority($b), $a['total_debt']]);
+    $listTitle = 'لیستی پەیوەندی ئەمڕۆ' . ($reason !== '' ? ': ' . DebtCollection::CALL_REASONS[$reason][0] : '');
+} elseif (($_GET['promised'] ?? '') === '1') {
+    $debtors = array_values(array_filter($debtors, fn($d) => DebtCollection::isActivePromise($d)));
+    usort($debtors, fn($a, $b) => strcmp((string)$a['promised_date'], (string)$b['promised_date']));
+    $listTitle = 'بەڵێنەکان';
+}
+if ($dcDoctorId !== null || $doctorFilter || $listTitle !== '') {
+    // A part of the list: the figures on top are that part's, not the whole clinic's.
     $stats = [
         'total_debtors' => count($debtors),
         'total_debt' => array_sum(array_column($debtors, 'total_debt')),
@@ -112,7 +129,8 @@ $html = '
     .footer-note { text-align: center; font-size: 9px; color: #999; margin-top: 15px; border-top: 1px solid #eee; padding-top: 8px; }
 </style>
 
-<h2>ڕاپۆرتی کۆکردنەوەی قەرز و پەیوەندیکردن</h2>
+<h2>ڕاپۆرتی کۆکردنەوەی قەرز و پەیوەندیکردن</h2>' . ($listTitle !== '' ? '
+<div class="report-meta"><strong>' . htmlspecialchars($listTitle) . '</strong></div>' : '') . '
 <div class="report-meta">
     بەروار: ' . $reportDate . ' &nbsp;|&nbsp; کات: ' . $reportTime . ' &nbsp;|&nbsp; ئامادەکار: ' . htmlspecialchars($currentUser['full_name']) . '
 </div>
@@ -147,8 +165,8 @@ if (empty($debtors)) {
         <thead>
             <tr>
                 <th style="width:3%;">#</th>
-                <th style="width:13%;">نەخۆش</th>
-                <th style="width:12%;">دکتۆر</th>
+                <th style="width:16%;">نەخۆش</th>
+                <th style="width:9%;">دکتۆر</th>
                 <th style="width:9%;">بەرواری ئیش</th>
                 <th style="width:8%;">بەرواری پارەدان</th>
                 <th style="width:9%;">ژمارەی مۆبایل</th>
@@ -198,21 +216,21 @@ if (empty($debtors)) {
             $totalNote .= '<br><span style="font-size:9px;color:#666;">پەسەندنەکراو: ' . number_format($debtor['unapproved']) . '</span>';
         }
         $note = $debtor['last_call_note'] ? mb_substr($debtor['last_call_note'], 0, 40) . (mb_strlen($debtor['last_call_note']) > 40 ? '...' : '') : '—';
-        $normalDueDate = $debtor['next_normal_due_date'] ?? null;
-        $nextInstallmentDate = $debtor['next_installment_due_date'] ?? null;
-        $nextDueDate = $debtor['next_due_date'] ?? ($normalDueDate ?: $nextInstallmentDate);
-        $dueSource = 'قەرزی ئاسایی';
-        if ($nextInstallmentDate && (!$normalDueDate || $nextInstallmentDate <= $normalDueDate)) {
-            $dueSource = 'قیست';
-        }
-        $dueLabel = $nextDueDate
-            ? date('Y/m/d', strtotime($nextDueDate)) . '<br><span style="font-size:9px;color:#666;">' . $dueSource . '</span>'
+        $due = DebtCollection::nextDue($debtor);
+        $dueLabel = $due
+            ? date('Y/m/d', strtotime($due['date'])) . '<br><span style="font-size:9px;color:' . ($due['late'] ? '#a61b1b' : '#666') . ';">' . $due['label'] . '</span>'
             : '—';
+        // why this patient is called today, and when they come
+        $reasonNote = !in_array(DebtCollection::callReason($debtor), ['', 'never', 'visit'], true)
+            ? '<br><span style="font-size:9px;color:#8a4500;">' . htmlspecialchars(DebtCollection::callReasonText($debtor)) . '</span>' : '';
+        if ($debtor['next_visit']) {
+            $reasonNote .= '<br><span style="font-size:9px;color:#1565c0;">مەوعید: ' . date('Y/m/d', strtotime($debtor['next_visit'])) . '</span>';
+        }
 
         $html .= '
             <tr>
                 <td>' . ($i + 1) . '</td>
-                <td><strong>' . htmlspecialchars($debtor['patient_name']) . '</strong><br><span style="font-size:9px;color:#888;">' . htmlspecialchars($debtor['patient_code']) . '</span></td>
+                <td><strong>' . htmlspecialchars($debtor['patient_name']) . '</strong><br><span style="font-size:9px;color:#888;">' . htmlspecialchars($debtor['patient_code']) . '</span>' . $reasonNote . '</td>
                 <td style="font-size:10px;">' . $doctorCell . '</td>
                 <td>' . $workCell . '</td>
                 <td>' . $dueLabel . '</td>

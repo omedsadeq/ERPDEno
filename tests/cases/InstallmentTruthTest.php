@@ -191,10 +191,10 @@ $t->assertTrue(!empty($inst->getPlanById($plan9)['synced_at']), 'and is not look
 $base = ['total_debt' => 1000, 'call_optout' => 0, 'next_follow_up' => null, 'overdue_installments' => 0, 'total_calls' => 1,
     'last_call_date' => date('Y-m-d H:i:s'), 'last_call_status' => 'answered', 'promised_date' => null, 'promised_on' => null, 'last_payment_date' => null];
 $ago = fn(int $days) => date('Y-m-d H:i:s', strtotime("-$days days"));
-$q = fn(array $d) => DebtCollection::callPriority($d + $base);
-$t->assertSame(0, $q([]), 'spoken to today: not called again');
-$t->assertSame(2, $q(['promised_date' => substr($ago(3), 0, 10), 'promised_on' => $ago(10)]), 'a promise whose day passed with no money');
-$t->assertSame(0, $q(['promised_date' => substr($ago(3), 0, 10), 'promised_on' => $ago(10), 'last_payment_date' => $ago(5)]), 'who paid earlier than promised did not break it');
-$t->assertSame(5, $q(['last_call_date' => $ago(1), 'last_call_status' => 'no_answer']), 'nobody answered yesterday: call again');
-$t->assertSame(6, $q(['last_call_date' => $ago(31)]), 'more than a month without a call');
-$t->assertSame(0, $q(['next_follow_up' => date('Y-m-d', strtotime('+3 days')), 'last_call_date' => $ago(40)]), 'a follow-up day that has not come yet');
+$q = fn(array $d) => DebtCollection::callReason($d + $base);
+$t->assertSame('', $q([]), 'spoken to today: not called again');
+$t->assertSame('broken', $q(['promised_date' => substr($ago(3), 0, 10), 'promised_on' => $ago(10), 'last_call_date' => $ago(10)]), 'a promise whose day passed with no money');
+$t->assertSame('', $q(['promised_date' => substr($ago(3), 0, 10), 'promised_on' => $ago(10), 'last_call_date' => $ago(10), 'last_payment_date' => $ago(5)]), 'who paid earlier than promised did not break it');
+$t->assertSame('no_answer', $q(['last_call_date' => $ago(1), 'last_call_status' => 'no_answer']), 'nobody answered yesterday: call again');
+$t->assertSame('month', $q(['last_call_date' => $ago(31)]), 'more than a month without a call');
+$t->assertSame('', $q(['next_follow_up' => date('Y-m-d', strtotime('+3 days')), 'last_call_date' => $ago(40)]), 'a follow-up day that has not come yet');

@@ -34,17 +34,8 @@ if (isset($financeGroups['approvals'])) {
 // Follow-ups due today for debt collection badge (admin, accountant, doctor).
 // A doctor's badge counts ONLY their own patients.
 if ($permission->can('page.debt_collection') && ($isAccountant || $isAdmin || $isDoctor)) {
-    $fuWhere = "cl.next_follow_up IS NOT NULL AND cl.next_follow_up <= CURDATE()";
-    $fuParams = [];
-    if ($auth->isRestrictedDoctor()) {
-        $fuWhere .= " AND EXISTS (SELECT 1 FROM patient_folders pf_fu WHERE pf_fu.patient_id = cl.patient_id AND pf_fu.doctor_id = :fu_doc)";
-        $fuParams['fu_doc'] = (int)($currentUser['id'] ?? 0);
-    }
-    $followUpsDueCount = (int)($db->fetch("SELECT COUNT(DISTINCT cl.patient_id) as cnt
-        FROM call_logs cl
-        INNER JOIN (SELECT patient_id, MAX(call_date) as max_date FROM call_logs GROUP BY patient_id) latest
-            ON cl.patient_id = latest.patient_id AND cl.call_date = latest.max_date
-        WHERE {$fuWhere}", $fuParams)['cnt'] ?? 0);
+    require_once __DIR__ . '/../classes/DebtCollection.php';
+    $followUpsDueCount = (new DebtCollection())->followUpsDue($auth->isRestrictedDoctor() ? (int)($currentUser['id'] ?? 0) : null);
 }
 
 // Prescriptions waiting at the دەرمانخانە counter. Wrapped because the table

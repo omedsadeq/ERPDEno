@@ -25,10 +25,14 @@ class DebtCollection {
      *               this doctor's work.
      * $workFilter   'done': every work behind the debt has the ✓ of «ئیشی تەواوبوو»;
      *               'open': some have none. Only chooses rows, never the figures.
+     * $onlyPatients these patients alone (who is at the clinic now, one window).
      *
-     * Each row also carries debtDetails() and its last payment (lastPayments()).
+     * Each row also carries debtDetails(), its last payment (lastPayments()), what
+     * came in on its promise (paidSince()) and its visits (visits()).
+     * next_due_date is the day the money was last agreed for: a promise that is
+     * not kept yet, a receipt's own day, or an instalment, whichever comes first.
      */
-    public function getDebtors($search = '', $callFilter = '', $sortBy = 'total_debt', $sortDir = 'DESC', $debtTypeFilter = '', $installmentDueFilter = '', $installmentDate = '', $dueDateFrom = '', $dueDateTo = '', $doctorId = null, $debtDoctorId = 0, $workFilter = '') {
+    public function getDebtors($search = '', $callFilter = '', $sortBy = 'total_debt', $sortDir = 'DESC', $debtTypeFilter = '', $installmentDueFilter = '', $installmentDate = '', $dueDateFrom = '', $dueDateTo = '', $doctorId = null, $debtDoctorId = 0, $workFilter = '', ?array $onlyPatients = null) {
         $params = [];
         $doctorId = $doctorId !== null ? (int)$doctorId : null;
 
@@ -75,19 +79,20 @@ class DebtCollection {
                 COALESCE(pl.overdue_installment_amount, 0) as overdue_installment_amount,
                 COALESCE(pl.due_today_installments, 0) as due_today_installments,
                 COALESCE(pl.upcoming_installments, 0) as upcoming_installments,
+                pl.last_overdue_installment,
 
-                -- the day agreed for a case that is not on instalments
+                -- receipts with an agreed day that are not on instalments
                 nd.next_normal_due_date,
                 COALESCE(nd.normal_due_amount, 0) as normal_due_amount,
-                NULLIF(LEAST(
-                    COALESCE(nd.next_normal_due_date, '9999-12-31'),
-                    COALESCE(pl.next_installment_due_date, '9999-12-31')
-                ), '9999-12-31') as next_due_date,
+                COALESCE(nd.dated_debt, 0) as dated_debt,
+                COALESCE(nd.overdue_receipt_amount, 0) as overdue_receipt_amount,
+                nd.last_overdue_receipt,
 
-                lc.call_date as last_call_date, lc.call_status as last_call_status,
+                lc.call_date as last_call_date, lc.call_status as last_call_status, lc.channel as last_call_channel,
                 lc.report_note as last_call_note, lc.next_follow_up,
-                pr.promised_amount, pr.promised_date, pr.call_date as promised_on,
-                p.debt_call_optout as call_optout,
+                pr.promised_amount, pr.promised_date, pr.call_date as promised_on, pr.channel as promise_channel,
+                p.debt_call_optout as call_optout, p.updated_at as patient_updated_at,
+                " . self::unansweredDaysSql('p.id') . " as unanswered_days,
                 (SELECT COUNT(*) FROM call_logs cl WHERE cl.patient_id = p.id) as total_calls
 
                 FROM " . PatientDebt::tableSql($doctorId) . " pd
@@ -101,6 +106,7 @@ class DebtCollection {
                                 ORDER BY isch.due_date, isch.installment_number), ',', 1) + 0 AS next_installment_amount,
                            SUM(isch.due_date < CURDATE() AND {$due} > 0.009) AS overdue_installments,
                            SUM(CASE WHEN isch.due_date < CURDATE() THEN {$due} ELSE 0 END) AS overdue_installment_amount,
+                           MAX(CASE WHEN isch.due_date < CURDATE() AND {$due} > 0.009 THEN isch.due_date END) AS last_overdue_installment,
                            SUM(isch.due_date = CURDATE() AND {$due} > 0.009) AS due_today_installments,
                            SUM(isch.due_date > CURDATE() AND {$due} > 0.009) AS upcoming_installments
                     FROM installment_plans ip
@@ -111,13 +117,16 @@ class DebtCollection {
                     GROUP BY pf.patient_id
                 ) pl ON pl.patient_id = p.id
                 LEFT JOIN (
-                    SELECT pf.patient_id, MIN(c.payment_due_date) AS next_normal_due_date, SUM(v.balance) AS normal_due_amount
-                    FROM cases c
-                    INNER JOIN patient_folders pf ON pf.id = c.folder_id
-                    INNER JOIN v_case_financial_summary v ON v.case_id = c.id
-                    WHERE c.payment_due_date IS NOT NULL AND v.balance >= 1{$scope}
-                      AND NOT EXISTS (SELECT 1 FROM installment_plans ip WHERE ip.case_id = c.id AND ip.status = 'active')
-                    GROUP BY pf.patient_id
+                    SELECT days.patient_id, MIN(days.due_date) AS next_normal_due_date, SUM(days.balance) AS dated_debt,
+                           SUM(CASE WHEN days.due_date < CURDATE() THEN days.balance ELSE 0 END) AS overdue_receipt_amount,
+                           MAX(CASE WHEN days.due_date < CURDATE() THEN days.due_date END) AS last_overdue_receipt,
+                           -- all that is late, or else what is due on the first day
+                           COALESCE(NULLIF(SUM(CASE WHEN days.due_date < CURDATE() THEN days.balance ELSE 0 END), 0),
+                               SUBSTRING_INDEX(GROUP_CONCAT(days.balance ORDER BY days.due_date), ',', 1) + 0) AS normal_due_amount
+                    FROM (SELECT dr.patient_id, dr.due_date, SUM(dr.balance) AS balance
+                          FROM (" . self::datedReceiptsSql($scope) . ") dr
+                          GROUP BY dr.patient_id, dr.due_date) days
+                    GROUP BY days.patient_id
                 ) nd ON nd.patient_id = p.id
                 LEFT JOIN call_logs lc ON lc.id = (SELECT cl.id FROM call_logs cl WHERE cl.patient_id = p.id
                     ORDER BY cl.call_date DESC, cl.id DESC LIMIT 1)
@@ -125,6 +134,9 @@ class DebtCollection {
                     ORDER BY cl.call_date DESC, cl.id DESC LIMIT 1)
                 WHERE pd.total_debt > 0";
 
+        if ($onlyPatients !== null) {
+            $sql .= ' AND p.id IN (' . (implode(',', array_map('intval', $onlyPatients)) ?: '0') . ')';
+        }
         if (!empty($search)) {
             $sql .= " AND (p.full_name LIKE :search OR p.phone LIKE :search2 OR p.patient_code LIKE :search3 OR p.phone2 LIKE :search4)";
             $params['search'] = "%{$search}%";
@@ -137,11 +149,15 @@ class DebtCollection {
         if ($callFilter === 'not_called') {
             $sql .= " AND lc.id IS NULL";
         } elseif ($callFilter === 'called_today') {
-            $sql .= " AND lc.call_date >= CURDATE()";
+            $sql .= " AND lc.call_date >= CURDATE() AND lc.channel = 'phone'";
         } elseif ($callFilter === 'overdue_call') {
             $sql .= " AND (lc.id IS NULL OR lc.call_date < DATE_SUB(CURDATE(), INTERVAL 30 DAY))";
         } elseif ($callFilter === 'follow_up_today') {
             $sql .= " AND lc.next_follow_up <= CURDATE()";
+        } elseif ($callFilter === 'no_answer') {
+            $sql .= " AND lc.call_status IN ('no_answer', 'busy')";
+        } elseif ($callFilter === 'wrong_number') {
+            $sql .= " AND lc.call_status = 'wrong_number'";
         }
 
         $onPlan = 'COALESCE(pl.plan_left, 0) > 0';
@@ -178,47 +194,13 @@ class DebtCollection {
             $params['installment_date'] = $installmentDate;
         }
 
-        if ($dueDateFrom !== '' && $dueDateTo !== '') {
-            $sql .= " AND (
-                EXISTS (
-                    SELECT 1
-                    FROM cases c_due_filter
-                    INNER JOIN patient_folders pf_due_filter ON c_due_filter.folder_id = pf_due_filter.id
-                    INNER JOIN v_case_financial_summary vcs_due_filter ON vcs_due_filter.case_id = c_due_filter.id
-                    WHERE pf_due_filter.patient_id = p.id
-                    AND c_due_filter.payment_due_date BETWEEN :normal_due_from AND :normal_due_to
-                    AND vcs_due_filter.balance >= 1
-                    AND NOT EXISTS (
-                        SELECT 1 FROM installment_plans ip_due_filter
-                        WHERE ip_due_filter.case_id = c_due_filter.id AND ip_due_filter.status = 'active'
-                    )
-                )
-                OR EXISTS (
-                    SELECT 1
-                    FROM installment_schedule isch_due_filter
-                    INNER JOIN installment_plans ip_due_filter2 ON isch_due_filter.plan_id = ip_due_filter2.id
-                    INNER JOIN cases c_due_filter2 ON ip_due_filter2.case_id = c_due_filter2.id
-                    INNER JOIN patient_folders pf_due_filter2 ON c_due_filter2.folder_id = pf_due_filter2.id
-                    WHERE pf_due_filter2.patient_id = p.id
-                    AND ip_due_filter2.status = 'active'
-                    AND " . Installment::rowDueSql('isch_due_filter') . " > 0.009
-                    AND isch_due_filter.due_date BETWEEN :installment_due_from AND :installment_due_to
-                )
-            )";
-            $params['normal_due_from'] = $dueDateFrom;
-            $params['normal_due_to'] = $dueDateTo;
-            $params['installment_due_from'] = $dueDateFrom;
-            $params['installment_due_to'] = $dueDateTo;
-        }
-
         // Sort mapping
         $sortMap = [
             'total_debt' => 'total_debt',
             'patient_name' => 'p.full_name',
             'last_call_date' => 'last_call_date',
             'remaining_balance' => 'total_debt',
-            'next_installment_due_date' => 'next_installment_due_date',
-            'next_due_date' => 'next_due_date'
+            'next_installment_due_date' => 'next_installment_due_date IS NULL, next_installment_due_date'
         ];
         $orderCol = $sortMap[$sortBy] ?? 'total_debt';
         $sql .= " ORDER BY {$orderCol} {$sortDir}, p.id";
@@ -228,11 +210,24 @@ class DebtCollection {
         $details = $this->debtDetails($ids, $doctorId);
         $payments = $this->lastPayments($ids);
         $billed = PatientDebt::billed($ids, $doctorId); // کۆی گشتی − دراوە = the debt, before any credit
+        $visits = $this->visits($ids, $doctorId);
+        $since = $this->paidSince(array_filter(array_column($rows, 'promised_on', 'patient_id')), array_column($rows, 'promised_date', 'patient_id'));
         foreach ($rows as &$row) {
             $id = (int)$row['patient_id'];
-            $row += ['total_amount' => $billed[$id]['total'], 'total_paid' => $billed[$id]['paid']] + $details[$id] + $payments[$id];
+            $row += ['total_amount' => $billed[$id]['total'], 'total_paid' => $billed[$id]['paid'], 'paid_since_promise' => $since[$id] ?? 0.0]
+                + $details[$id] + $payments[$id] + $visits[$id];
+            $row['next_due_date'] = min(array_filter([
+                $row['next_normal_due_date'], $row['next_installment_due_date'],
+                self::promiseOpen($row) ? $row['promised_date'] : null,
+            ]) ?: [null]);
         }
         unset($row);
+
+        if ($dueDateFrom !== '' && $dueDateTo !== '') {
+            $inDays = $this->dueBetween($dueDateFrom, $dueDateTo, $doctorId);
+            $rows = array_values(array_filter($rows, fn($r) => isset($inDays[(int)$r['patient_id']])
+                || (self::promiseOpen($r) && $r['promised_date'] >= $dueDateFrom && $r['promised_date'] <= $dueDateTo)));
+        }
 
         if (in_array($workFilter, ['done', 'open'], true)) {
             $works = PatientDebt::workState($ids, $doctorId);
@@ -248,9 +243,74 @@ class DebtCollection {
         if ($sortBy === 'work_date') {
             $sign = $sortDir === 'ASC' ? 1 : -1;
             usort($rows, fn($a, $b) => $sign * strcmp((string)$a['work_date'], (string)$b['work_date']));
+        } elseif ($sortBy === 'next_due_date') { // who has no agreed day comes last, whichever way
+            $sign = $sortDir === 'ASC' ? 1 : -1;
+            usort($rows, fn($a, $b) => [$a['next_due_date'] === null, $sign * strcmp((string)$a['next_due_date'], (string)$b['next_due_date'])]
+                <=> [$b['next_due_date'] === null, 0]);
         }
 
         return $rows;
+    }
+
+    /** Days in a row on which nobody answered, up to the patient's last call. */
+    private static function unansweredDaysSql(string $patientId): string {
+        return "(SELECT COUNT(DISTINCT DATE(na.call_date)) FROM call_logs na
+                  WHERE na.patient_id = {$patientId} AND na.call_status IN ('no_answer', 'busy')
+                    AND na.id > COALESCE((SELECT MAX(an.id) FROM call_logs an
+                        WHERE an.patient_id = {$patientId} AND an.call_status NOT IN ('no_answer', 'busy')), 0))";
+    }
+
+    public function unansweredDays(int $patientId): int {
+        return (int)$this->db->fetch('SELECT ' . self::unansweredDaysSql((string)$patientId) . ' AS n')['n'];
+    }
+
+    /** What a receipt still owes, for a query with case_invoices ci and paidOnReceiptsSql() ap. */
+    private const RECEIPT_BALANCE = "GREATEST(0, GREATEST(0, ci.total_amount - ci.discount_amount)
+                        - GREATEST(0, COALESCE(ci.draft_received_amount, 0))
+                        - GREATEST(0, COALESCE(ci.prior_paid_amount, 0))
+                        - GREATEST(0, COALESCE(ci.advance_paid_amount, 0))
+                        - COALESCE(ap.paid, 0))";
+
+    private const PAID_ON_RECEIPTS = "(SELECT pa.invoice_id, SUM(pa.allocated_amount) AS paid
+                        FROM payment_allocations pa
+                        INNER JOIN payments py ON py.id = pa.payment_id AND py.status = 'approved'
+                        GROUP BY pa.invoice_id)";
+
+    /**
+     * Receipts still owed that carry an agreed pay-back day (their own, or the
+     * case's) and are not on a running instalment plan. The patient's last word
+     * counts: a promise made after the receipt was sent takes the place of its day.
+     */
+    private static function datedReceiptsSql(string $scope): string {
+        return "SELECT pf.patient_id, ci.id AS invoice_id, COALESCE(ci.promised_date, c.payment_due_date) AS due_date,
+                       " . self::RECEIPT_BALANCE . " AS balance
+                FROM case_invoices ci
+                INNER JOIN cases c ON c.id = ci.case_id
+                INNER JOIN patient_folders pf ON pf.id = c.folder_id
+                LEFT JOIN " . self::PAID_ON_RECEIPTS . " ap ON ap.invoice_id = ci.id
+                WHERE ci.accounting_status = 'approved'{$scope}
+                  AND COALESCE(ci.promised_date, c.payment_due_date) >= '2000-01-01'
+                  AND NOT EXISTS (SELECT 1 FROM installment_plans ip WHERE ip.case_id = ci.case_id AND ip.status = 'active')
+                  AND NOT EXISTS (SELECT 1 FROM call_logs lw WHERE lw.patient_id = pf.patient_id AND lw.promised_date IS NOT NULL
+                        AND lw.call_date > COALESCE(ci.sent_at, ci.created_at))
+                HAVING balance >= " . PatientDebt::SMALLEST;
+    }
+
+    /** Patients with an unpaid instalment or a receipt's day between two days: [patient id => true]. */
+    private function dueBetween(string $from, string $to, ?int $doctorId): array {
+        $scope = $doctorId !== null ? " AND pf.doctor_id = {$doctorId}" : '';
+        $rows = $this->db->fetchAll(
+            "SELECT dr.patient_id FROM (" . self::datedReceiptsSql($scope) . ") dr WHERE dr.due_date BETWEEN :rf AND :rt
+             UNION
+             SELECT pf.patient_id
+             FROM installment_schedule isch
+             INNER JOIN installment_plans ip ON ip.id = isch.plan_id AND ip.status = 'active'
+             INNER JOIN cases c ON c.id = ip.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             WHERE " . Installment::rowDueSql('isch') . " > 0.009 AND isch.due_date BETWEEN :if AND :it{$scope}",
+            ['rf' => $from, 'rt' => $to, 'if' => $from, 'it' => $to]
+        );
+        return array_fill_keys(array_map('intval', array_column($rows, 'patient_id')), true);
     }
 
     /**
@@ -287,20 +347,13 @@ class DebtCollection {
                     ci.accounting_status, ci.total_amount, ci.discount_amount,
                     c.is_historical, c.historical_date,
                     COALESCE(iu.id, fu.id, 0) AS doctor_id, COALESCE(iu.full_name, fu.full_name, '') AS doctor_name,
-                    GREATEST(0, GREATEST(0, ci.total_amount - ci.discount_amount)
-                        - GREATEST(0, COALESCE(ci.draft_received_amount, 0))
-                        - GREATEST(0, COALESCE(ci.prior_paid_amount, 0))
-                        - GREATEST(0, COALESCE(ci.advance_paid_amount, 0))
-                        - COALESCE(ap.paid, 0)) AS balance
+                    " . self::RECEIPT_BALANCE . " AS balance
              FROM case_invoices ci
              INNER JOIN cases c ON c.id = ci.case_id
              INNER JOIN patient_folders pf ON pf.id = c.folder_id
              LEFT JOIN users iu ON iu.id = ci.doctor_id AND iu.role = 'doctor'
              LEFT JOIN users fu ON fu.id = pf.doctor_id
-             LEFT JOIN (SELECT pa.invoice_id, SUM(pa.allocated_amount) AS paid
-                        FROM payment_allocations pa
-                        INNER JOIN payments py ON py.id = pa.payment_id AND py.status = 'approved'
-                        GROUP BY pa.invoice_id) ap ON ap.invoice_id = ci.id
+             LEFT JOIN " . self::PAID_ON_RECEIPTS . " ap ON ap.invoice_id = ci.id
              WHERE pf.patient_id IN ($in) AND ci.accounting_status <> 'cancelled'" . ($doctorId !== null ? " AND pf.doctor_id = {$doctorId}" : '') . "
              ORDER BY ci.case_id, ci.invoice_seq"
         );
@@ -432,6 +485,131 @@ class DebtCollection {
     }
 
     /**
+     * What each patient paid on the debt after a promise: receipts of the counter,
+     * instalments, ئامانەت and X-ray debts. Chair cash is not in it, because it is
+     * written on the receipt of a new work and pays for that work.
+     *
+     * @param array $madeAt   patient id => when the promise was made
+     * @param array $promised patient id => the promised day
+     * @return array patient id => amount
+     */
+    private function paidSince(array $madeAt, array $promised): array {
+        if (!$madeAt) return [];
+        $in = implode(',', array_map('intval', array_keys($madeAt)));
+        $out = array_fill_keys(array_map('intval', array_keys($madeAt)), 0.0);
+        foreach ([
+            "SELECT pf.patient_id, pay.payment_date AS day, pay.amount
+             FROM payments pay
+             INNER JOIN cases c ON c.id = pay.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             WHERE pf.patient_id IN ($in) AND pay.status = 'approved'",
+            "SELECT pf.patient_id, ip.paid_at AS day, ip.amount
+             FROM installment_payments ip
+             INNER JOIN installment_plans pl ON pl.id = ip.plan_id
+             INNER JOIN cases c ON c.id = pl.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             WHERE pf.patient_id IN ($in) AND ip.payment_id IS NULL",
+            "SELECT al.patient_id, a.received_at AS day, al.amount
+             FROM patient_advance_allocations al
+             INNER JOIN patient_advances a ON a.id = al.advance_id
+             WHERE al.patient_id IN ($in) AND al.reversed_at IS NULL AND al.payment_id IS NULL",
+            "SELECT d.patient_id, xp.created_at AS day, xp.amount
+             FROM xray_debt_payments xp
+             INNER JOIN patient_xray_debts d ON d.id = xp.debt_id
+             WHERE d.patient_id IN ($in)",
+        ] as $sql) {
+            foreach ($this->db->fetchAll($sql) as $r) {
+                $pid = (int)$r['patient_id'];
+                if (self::paidAfter((string)$r['day'], (string)$madeAt[$pid], (string)$promised[$pid])) {
+                    $out[$pid] += (float)$r['amount'];
+                }
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * When each patient comes and came, for the call list and the front desk.
+     *
+     * patient id => [
+     *   'next_visit'      => the next appointment day (today included), or null
+     *   'next_visit_time', 'next_visit_doctor'
+     *   'visit_promised'  => the money said to be brought on that visit, or null
+     *   'last_visit'      => the last day at the clinic, or null
+     *   'in_clinic'       => in the waiting room right now
+     * ]
+     * $doctorId: only that doctor's appointments and patients in the room.
+     */
+    public function visits(array $patientIds, ?int $doctorId = null): array {
+        $ids = array_values(array_unique(array_map('intval', $patientIds)));
+        $out = array_fill_keys($ids, ['next_visit' => null, 'next_visit_time' => null, 'next_visit_doctor' => null,
+            'visit_promised' => null, 'last_visit' => null, 'in_clinic' => false]);
+        if (!$ids) return $out;
+        $in = implode(',', $ids);
+        $mine = fn(string $alias) => $doctorId !== null ? " AND {$alias}.doctor_id = " . (int)$doctorId : '';
+
+        foreach ($this->db->fetchAll(
+            "SELECT a.patient_id, a.appointment_date, a.appointment_time, a.promised_amount, u.full_name AS doctor
+             FROM appointments a
+             LEFT JOIN users u ON u.id = a.doctor_id
+             WHERE a.patient_id IN ($in) AND a.appointment_date >= CURDATE()
+               AND a.status IN ('scheduled', 'confirmed', 'rescheduled', 'waiting', 'in_progress')" . $mine('a') . "
+             ORDER BY a.appointment_date DESC, a.appointment_time DESC"
+        ) as $r) { // the earliest is written last
+            $pid = (int)$r['patient_id'];
+            $out[$pid]['next_visit'] = $r['appointment_date'];
+            $out[$pid]['next_visit_time'] = substr((string)$r['appointment_time'], 0, 5);
+            $out[$pid]['next_visit_doctor'] = $r['doctor'];
+            $out[$pid]['visit_promised'] = (float)$r['promised_amount'] > 0 ? (float)$r['promised_amount'] : null;
+        }
+
+        $came = ["SELECT wr.patient_id, DATE(MAX(wr.check_in_time)) AS day,
+                         MAX(wr.status NOT IN ('completed', 'rejected', 'cancelled', 'left') AND wr.check_in_time >= CURDATE()) AS here
+                  FROM waiting_room wr
+                  WHERE wr.patient_id IN ($in) AND wr.status NOT IN ('rejected', 'cancelled')" . $mine('wr') . "
+                  GROUP BY wr.patient_id"];
+        if ($doctorId === null) {
+            $came[] = "SELECT v.patient_id, MAX(v.visit_date) AS day, 0 AS here FROM visits v
+                       WHERE v.patient_id IN ($in) AND v.visit_date <= CURDATE() GROUP BY v.patient_id";
+        }
+        foreach ($came as $sql) {
+            foreach ($this->db->fetchAll($sql) as $r) {
+                $pid = (int)$r['patient_id'];
+                $out[$pid]['last_visit'] = max((string)$out[$pid]['last_visit'], (string)$r['day']) ?: null;
+                $out[$pid]['in_clinic'] = $out[$pid]['in_clinic'] || (int)$r['here'] === 1;
+            }
+        }
+        return $out;
+    }
+
+    /** The «سەردان» filter of the call list: what each choice means. */
+    public const VISIT_FILTERS = [
+        'soon'  => 'مەوعیدی هەیە لە 7 ڕۆژی داهاتوو',
+        'next'  => 'مەوعیدی داهاتووی هەیە',
+        'came'  => 'دوای دوایین ئیش هاتووە و پارەی نەداوە',
+        'away'  => 'مەوعیدی نییە و 30 ڕۆژە نەهاتووە',
+    ];
+
+    /** Does a row of getDebtors() belong to one of VISIT_FILTERS? Any other word keeps it. */
+    public static function visitMatches(array $d, string $filter): bool {
+        $next = (string)($d['next_visit'] ?? '');
+        $lastWork = $d['works'] ? end($d['works'])['date'] : '';
+        $lastVisit = (string)($d['last_visit'] ?? '');
+        switch ($filter) {
+            case 'soon':
+                return $next !== '' && $next <= date('Y-m-d', strtotime('+7 days'));
+            case 'next':
+                return $next !== '';
+            case 'came':
+                return $lastVisit !== '' && $lastWork !== '' && $lastVisit > $lastWork
+                    && substr((string)($d['last_payment_date'] ?? ''), 0, 10) <= $lastWork;
+            case 'away':
+                return $next === '' && max($lastVisit, $lastWork) <= date('Y-m-d', strtotime('-30 days'));
+        }
+        return true;
+    }
+
+    /**
      * «دوایین پارەدان» as every debt list and its print write it.
      * @return array [text, explanation]; the text is '' when nothing was ever paid
      */
@@ -458,12 +636,14 @@ class DebtCollection {
     }
 
     /**
-     * Log a call for a patient
+     * Log a call for a patient. $channel 'desk' = said at the clinic, not a call
+     * (DebtAlert::agreeDay).
      */
-    public function logCall($patientId, $calledBy, $callStatus, $reportNote, $nextFollowUp = null, $promisedAmount = null, $promisedDate = null) {
+    public function logCall($patientId, $calledBy, $callStatus, $reportNote, $nextFollowUp = null, $promisedAmount = null, $promisedDate = null, $channel = 'phone') {
         $data = [
             'patient_id' => intval($patientId),
             'called_by' => intval($calledBy),
+            'channel' => $channel === 'desk' ? 'desk' : 'phone',
             'call_date' => date('Y-m-d H:i:s'),
             'call_status' => $callStatus,
             'report_note' => trim($reportNote),
@@ -484,21 +664,16 @@ class DebtCollection {
             'id = :id', ['id' => intval($patientId)]);
     }
 
-    // ── Call queue priority (shared by page + API) ─────────────────────
+    // ── Promises ───────────────────────────────────────────────────────
 
-    /**
-     * Did money come in after the promise was made? Early and part payments count:
-     * who paid something is not «بەڵێنی شکاو»; what is left goes on like any debt.
-     */
-    private static function paidSincePromise(array $d): bool {
-        $paid = (string)($d['last_payment_date'] ?? '');
+    /** Did this money come in after the promise was made (or on the promised day itself)? */
+    private static function paidAfter(string $paid, string $made, string $promisedDay): bool {
         if ($paid === '') {
             return false;
         }
-        if (substr($paid, 0, 10) >= substr((string)$d['promised_date'], 0, 10)) {
+        if (substr($paid, 0, 10) >= substr($promisedDay, 0, 10)) {
             return true;
         }
-        $made = (string)($d['promised_on'] ?? '');
         if ($made === '') {
             return false;
         }
@@ -510,47 +685,234 @@ class DebtCollection {
     }
 
     /**
-     * Patient promised to pay on a FUTURE date and hasn't paid yet:
-     * they sit in the blue waiting list — no calls until the date arrives.
+     * Where the patient's last promise stands: '' (none), 'waiting' (its day has
+     * not come: no calls until then), 'today', 'broken' (the day passed) or 'kept'.
+     * A promise of an amount is kept by that amount; one without an amount by any
+     * payment.
      */
-    public static function isActivePromise(array $d) {
-        return !empty($d['promised_date'])
-            && substr($d['promised_date'], 0, 10) > date('Y-m-d')
-            && $d['total_debt'] > 0
-            && !self::paidSincePromise($d);
-    }
-
-    /**
-     * The promised date passed, debt remains, and no payment came after the promise.
-     */
-    public static function isBrokenPromise(array $d) {
-        return !empty($d['promised_date'])
-            && substr($d['promised_date'], 0, 10) < date('Y-m-d')
-            && $d['total_debt'] > 0
-            && !self::paidSincePromise($d);
-    }
-
-    /**
-     * Who to call today, in order:
-     * 1 follow-up due · 2 broken promise · 3 overdue installments · 4 never called ·
-     * 5 nobody answered last time · 6 the last call is more than 30 days old.
-     * 0 = not in the queue (opted out, waiting on an active promise or a follow-up
-     * day that has not come, or spoken to lately).
-     */
-    public static function callPriority(array $d) {
+    public static function promiseState(array $d): string {
+        if (empty($d['promised_date']) || $d['total_debt'] <= 0) {
+            return '';
+        }
+        $kept = (float)($d['promised_amount'] ?? 0) > 0
+            ? self::promiseLeft($d) < PatientDebt::SMALLEST
+            : self::paidAfter((string)($d['last_payment_date'] ?? ''), (string)($d['promised_on'] ?? ''), (string)$d['promised_date']);
+        if ($kept) {
+            return 'kept';
+        }
+        $day = substr($d['promised_date'], 0, 10);
         $today = date('Y-m-d');
-        if ((int)($d['call_optout'] ?? 0) === 1) return 0;
-        if (self::isActivePromise($d)) return 0;
-        if (!empty($d['next_follow_up']) && substr($d['next_follow_up'], 0, 10) <= $today) return 1;
-        if (self::isBrokenPromise($d)) return 2;
-        if (!empty($d['overdue_installments'])) return 3;
-        if (empty($d['total_calls'])) return 4;
-        if (!empty($d['next_follow_up'])) return 0;
-        // A call nobody answered is not a call made: try again the next day.
-        $lastCall = substr((string)($d['last_call_date'] ?? ''), 0, 10);
-        if ($lastCall !== '' && $lastCall < $today && in_array($d['last_call_status'] ?? '', ['no_answer', 'busy'], true)) return 5;
-        if ($lastCall !== '' && $lastCall < date('Y-m-d', strtotime('-30 days'))) return 6;
-        return 0;
+        return $day > $today ? 'waiting' : ($day === $today ? 'today' : 'broken');
+    }
+
+    /** What is still missing of the promised amount, never more than the debt. */
+    public static function promiseLeft(array $d): float {
+        return max(0.0, min((float)$d['total_debt'], (float)($d['promised_amount'] ?? 0) - (float)($d['paid_since_promise'] ?? 0)));
+    }
+
+    private static function promiseOpen(array $d): bool {
+        return in_array(self::promiseState($d), ['waiting', 'today', 'broken'], true);
+    }
+
+    public static function isActivePromise(array $d) {
+        return self::promiseState($d) === 'waiting';
+    }
+
+    public static function isBrokenPromise(array $d) {
+        return self::promiseState($d) === 'broken';
+    }
+
+    // ── Call queue (shared by page + print + API) ──────────────────────
+
+    /** Why a patient is called, the most urgent first: code => [short name, colour]. */
+    public const CALL_REASONS = [
+        'follow_up' => ['بەدواداچوون', '#c0392b'],
+        'broken'    => ['بەڵێنی شکاو', '#d35400'],
+        'overdue'   => ['کاتی دانەوە بەسەرچووە', '#b71c1c'],
+        'visit'     => ['بەم زووانە دێت', '#1565c0'],
+        'never'     => ['هێشتا پەیوەندی نەکراوە', '#8a5a00'],
+        'no_answer' => ['وەڵامی نەداوەتەوە', '#546e7a'],
+        'month'     => ['زیاتر لە مانگێک پێش ئێستا', '#6d4c41'],
+    ];
+
+    /** An appointment this near is a reason to call: the money can come with the patient. */
+    private const VISIT_SOON_DAYS = 3;
+    /** After a talk, the same reason waits this long before the next call. */
+    private const REST_DAYS = 7;
+
+    /**
+     * Why this patient is to be called today: a code of CALL_REASONS, or '' when
+     * not in the queue. Not in the queue: taken off the list, at the clinic now,
+     * waiting on a promise, a follow-up day or an agreed pay-back day that has not
+     * come, a wrong number nobody put right yet, or spoken to lately about the
+     * same thing.
+     */
+    public static function callReason(array $d): string {
+        $today = date('Y-m-d');
+        $day = fn(string $key) => substr((string)($d[$key] ?? ''), 0, 10);
+        $daysAgo = fn(int $n) => date('Y-m-d', strtotime("-{$n} days"));
+
+        if ((int)($d['call_optout'] ?? 0) === 1 || !empty($d['in_clinic'])) return '';
+        $promise = self::promiseState($d);
+        if ($promise === 'waiting') return '';
+
+        $status = (string)($d['last_call_status'] ?? '');
+        $last = $day('last_call_date');
+        if ($status === 'wrong_number' && (string)($d['patient_updated_at'] ?? '') <= (string)$d['last_call_date']) return '';
+
+        $followUp = $day('next_follow_up');
+        if ($followUp > $today) return '';
+        // the follow-up set for the day of a promise says nothing more once the promise is kept or broken
+        if ($followUp !== '' && !(in_array($promise, ['kept', 'broken'], true) && $followUp === $day('promised_date'))) return 'follow_up';
+
+        $unanswered = in_array($status, ['no_answer', 'busy'], true) ? max(1, (int)($d['unanswered_days'] ?? 1)) : 0;
+        $rest = self::daysToNextTry($unanswered);
+        // Something that began after the last call is news; the same old thing waits.
+        $callable = fn(string $began) => $last === '' || $last < $began || $last <= $daysAgo($rest);
+
+        if ($promise === 'broken' && $callable(date('Y-m-d', strtotime($day('promised_date') . ' +1 day')))) return 'broken';
+
+        $late = max($day('last_overdue_installment'), $day('last_overdue_receipt'));
+        if (((int)($d['overdue_installments'] ?? 0) > 0 || (float)($d['overdue_receipt_amount'] ?? 0) > 0)
+            && $callable($late !== '' ? date('Y-m-d', strtotime($late . ' +1 day')) : '')) return 'overdue';
+
+        // All of it has an agreed day that has not come: nothing to call about.
+        $agreed = (float)($d['installment_debt'] ?? 0) + (float)($d['dated_debt'] ?? 0);
+        if ($late === '' && $agreed > 0 && (float)$d['total_debt'] - $agreed < PatientDebt::SMALLEST) return '';
+
+        $visit = $day('next_visit');
+        if ($visit !== '' && $visit <= date('Y-m-d', strtotime('+' . self::VISIT_SOON_DAYS . ' days'))
+            && $callable(date('Y-m-d', strtotime($visit . ' -' . self::VISIT_SOON_DAYS . ' days')))) return 'visit';
+
+        if (empty($d['total_calls'])) return 'never';
+        if ($unanswered && $last <= $daysAgo($rest)) return 'no_answer';
+        if ($last !== '' && $last < $daysAgo(30)) return 'month';
+        return '';
+    }
+
+    /**
+     * How many days until the same patient is called again about the same thing.
+     * Nobody answered: the next day, then after 3 days, then once a week.
+     * @param int $unanswered days in a row on which nobody answered; 0 = they spoke
+     */
+    public static function daysToNextTry(int $unanswered): int {
+        return [1 => 1, 2 => 3][$unanswered] ?? self::REST_DAYS;
+    }
+
+    /** The place in the queue: 1 is called first, 0 is not in it. */
+    public static function callPriority(array $d): int {
+        $reason = self::callReason($d);
+        return $reason === '' ? 0 : array_search($reason, array_keys(self::CALL_REASONS), true) + 1;
+    }
+
+    /** The reason in one sentence, for whoever makes the call. '' when there is none. */
+    public static function callReasonText(array $d): string {
+        $date = fn(string $key) => date('Y/m/d', strtotime((string)$d[$key]));
+        switch (self::callReason($d)) {
+            case 'follow_up':
+                return self::promiseState($d) === 'today' ? self::promiseText($d) : 'کاتی بەدواداچوونە: ' . $date('next_follow_up');
+            case 'broken':
+                return self::promiseText($d);
+            case 'overdue':
+                return self::overdueText($d);
+            case 'visit':
+                return ($d['next_visit'] === date('Y-m-d') ? 'مەوعیدی ئەمڕۆی هەیە' : 'مەوعیدی هەیە لە ' . $date('next_visit')) . '، بیری بخەوە پارە بهێنێت'
+                    . ((float)($d['visit_promised'] ?? 0) > 0 ? ' (' . number_format((float)$d['visit_promised']) . ' دەهێنێت)' : '');
+            case 'never':
+                return 'هێشتا کەس پەیوەندی پێوە نەکردووە';
+            case 'no_answer':
+                return 'لە دوایین پەیوەندیدا وەڵامی نەدایەوە' . ((int)($d['unanswered_days'] ?? 1) > 1 ? ' (' . (int)$d['unanswered_days'] . ' ڕۆژ)' : '');
+            case 'month':
+                return 'دوایین پەیوەندی ' . $date('last_call_date') . ' بوو';
+        }
+        return '';
+    }
+
+    /** The patient's last promise in one sentence, '' when there is none or it is kept. */
+    public static function promiseText(array $d): string {
+        $state = self::promiseState($d);
+        if ($state === '' || $state === 'kept') {
+            return '';
+        }
+        $amount = (float)($d['promised_amount'] ?? 0);
+        $paid = $amount > 0 ? (float)($d['paid_since_promise'] ?? 0) : 0.0;
+        $what = $amount > 0 ? number_format($amount) : 'پارە';
+        $text = $state === 'today'
+            ? "بەڵێنی داوە ئەمڕۆ {$what} بدات"
+            : ($state === 'waiting' ? 'بەڵێنی داوە لە ' : 'بەڵێنی دابوو لە ') . date('Y/m/d', strtotime($d['promised_date'])) . " {$what} بدات";
+        if ($paid > 0) {
+            return $text . '، ' . number_format($paid) . 'ی داوە و ' . number_format(self::promiseLeft($d)) . 'ی ماوە';
+        }
+        return $text . ($state === 'broken' ? '، نەیداوە' : '');
+    }
+
+    /**
+     * «کاتی پارەدان» of the list and its print: the first agreed day, what it is
+     * and how much. null when no day was ever agreed.
+     * @return array|null ['date', 'kind' => promise|installment|receipt, 'label',
+     *                     'amount', 'number' (of the instalment), 'late', 'today']
+     */
+    public static function nextDue(array $d): ?array {
+        if (empty($d['next_due_date'])) {
+            return null;
+        }
+        $day = substr($d['next_due_date'], 0, 10);
+        $is = fn(string $key) => substr((string)($d[$key] ?? ''), 0, 10) === $day;
+        $late = $day < date('Y-m-d');
+        $today = $day === date('Y-m-d');
+        $pick = fn(string $lateLabel, string $todayLabel, string $label) => $late ? $lateLabel : ($today ? $todayLabel : $label);
+        $number = null;
+        if ($is('promised_date') && self::promiseOpen($d)) {
+            $kind = 'promise';
+            $label = $pick('بەڵێنی شکاو', 'بەڵێنی ئەمڕۆ', 'بەڵێن');
+            $amount = self::promiseLeft($d);
+        } elseif ($is('next_installment_due_date')) {
+            $kind = 'installment';
+            $label = $pick('قیستی دواکەوتوو', 'قیستی ئەمڕۆ', 'قیستی داهاتوو');
+            $amount = (float)$d['overdue_installment_amount'] ?: (float)$d['next_installment_amount'];
+            $number = (int)$d['next_installment_number'];
+        } else {
+            $kind = 'receipt';
+            $label = $pick('کاتی دانەوە بەسەرچوو', 'دانەوەی ئەمڕۆ', 'ڕۆژی دانەوە');
+            $amount = (float)$d['normal_due_amount'];
+        }
+        return ['date' => $day, 'kind' => $kind, 'label' => $label, 'amount' => $amount, 'number' => $number, 'late' => $late, 'today' => $today];
+    }
+
+    /**
+     * Has the follow-up day of this patient come, and is the patient still to be
+     * called? The day after an agreed day the reason is «بەڵێنی شکاو», and it
+     * still counts until somebody has called.
+     */
+    public static function followUpCame(array $d): bool {
+        $day = substr((string)($d['next_follow_up'] ?? ''), 0, 10);
+        return $day !== '' && $day <= date('Y-m-d') && in_array(self::callReason($d), ['follow_up', 'broken'], true);
+    }
+
+    /** How many such patients there are: the badge of the side menu, the same as the list's notice. */
+    public function followUpsDue(?int $doctorId = null): int {
+        $ids = array_column($this->db->fetchAll(
+            "SELECT DISTINCT cl.patient_id FROM call_logs cl
+             WHERE cl.next_follow_up <= CURDATE()
+               AND cl.id = (SELECT l.id FROM call_logs l WHERE l.patient_id = cl.patient_id ORDER BY l.call_date DESC, l.id DESC LIMIT 1)"
+        ), 'patient_id');
+        if (!$ids) {
+            return 0;
+        }
+        $rows = $this->getDebtors('', '', 'total_debt', 'DESC', '', '', '', '', '', $doctorId, 0, '', $ids);
+        return count(array_filter($rows, [self::class, 'followUpCame']));
+    }
+
+    /** What is late by an agreed day, in one sentence; '' when nothing is. */
+    public static function overdueText(array $d): string {
+        $parts = [];
+        if ((int)($d['overdue_installments'] ?? 0) > 0) {
+            $parts[] = (int)$d['overdue_installments'] . ' قیستی دواکەوتووە: ' . number_format((float)$d['overdue_installment_amount']);
+        }
+        if ((float)($d['overdue_receipt_amount'] ?? 0) > 0) {
+            $parts[] = 'دەبوو تا ' . date('Y/m/d', strtotime($d['next_normal_due_date'])) . ' ' . number_format((float)$d['overdue_receipt_amount']) . ' بدات';
+        }
+        return implode('، ', $parts);
     }
 
     // ── Work locks: one employee per patient at a time ─────────────────
@@ -670,7 +1032,7 @@ class DebtCollection {
                     SUM(CASE WHEN cl.call_status = 'paid' THEN 1 ELSE 0 END) AS paid
              FROM call_logs cl
              LEFT JOIN users u ON u.id = cl.called_by
-             WHERE DATE(cl.call_date) = CURDATE()
+             WHERE cl.call_date >= CURDATE() AND cl.channel = 'phone'
              GROUP BY cl.called_by, u.full_name
              ORDER BY calls DESC"
         );
@@ -729,15 +1091,10 @@ class DebtCollection {
         return [
             'total_debtors' => $totals['patients'],
             'total_debt' => $totals['total'],
-            'called_today' => $count('SELECT COUNT(DISTINCT patient_id) AS n FROM call_logs WHERE call_date >= CURDATE()'),
+            'called_today' => $count('SELECT COUNT(DISTINCT patient_id) AS n FROM call_logs WHERE channel = "phone" AND call_date >= CURDATE()'),
             'never_called' => $count("SELECT COUNT(*) AS n FROM ({$debtors}) d
                 WHERE NOT EXISTS (SELECT 1 FROM call_logs cl WHERE cl.patient_id = d.patient_id)"),
-            'follow_ups_due' => $count("SELECT COUNT(DISTINCT cl.patient_id) AS n
-                FROM call_logs cl
-                INNER JOIN (SELECT patient_id, MAX(call_date) AS max_date FROM call_logs GROUP BY patient_id) latest
-                    ON cl.patient_id = latest.patient_id AND cl.call_date = latest.max_date
-                INNER JOIN ({$debtors}) d ON d.patient_id = cl.patient_id
-                WHERE cl.next_follow_up IS NOT NULL AND cl.next_follow_up <= CURDATE()"),
+            'follow_ups_due' => $this->followUpsDue(),
             'collected_month' => $collected,
         ];
     }
@@ -840,9 +1197,10 @@ class DebtCollection {
         $join = ' LEFT JOIN patients p ON p.id = cl.patient_id';
 
         $totals = $this->db->fetch(
-            "SELECT COUNT(*) AS calls,
+            "SELECT COALESCE(SUM(cl.channel = 'phone'), 0) AS calls,
+                    COALESCE(SUM(cl.channel = 'desk'), 0) AS desk,
                     COUNT(DISTINCT cl.patient_id) AS patients,
-                    SUM(CASE WHEN cl.call_status NOT IN ('no_answer', 'busy', 'wrong_number') THEN 1 ELSE 0 END) AS answered,
+                    SUM(CASE WHEN cl.channel = 'phone' AND cl.call_status NOT IN ('no_answer', 'busy', 'wrong_number') THEN 1 ELSE 0 END) AS answered,
                     SUM(CASE WHEN cl.call_status = 'no_answer' THEN 1 ELSE 0 END) AS no_answer,
                     SUM(CASE WHEN cl.call_status = 'promised_to_pay' THEN 1 ELSE 0 END) AS promises,
                     COALESCE(SUM(CASE WHEN cl.call_status = 'promised_to_pay' THEN cl.promised_amount ELSE 0 END), 0) AS promised_amount,
@@ -861,8 +1219,8 @@ class DebtCollection {
 
         $byUser = $this->db->fetchAll(
             "SELECT cl.called_by, u.full_name,
-                    COUNT(*) AS calls,
-                    SUM(CASE WHEN cl.call_status NOT IN ('no_answer', 'busy', 'wrong_number') THEN 1 ELSE 0 END) AS answered,
+                    SUM(cl.channel = 'phone') AS calls,
+                    SUM(CASE WHEN cl.channel = 'phone' AND cl.call_status NOT IN ('no_answer', 'busy', 'wrong_number') THEN 1 ELSE 0 END) AS answered,
                     SUM(CASE WHEN cl.call_status = 'promised_to_pay' THEN 1 ELSE 0 END) AS promises,
                     COALESCE(SUM(CASE WHEN cl.call_status = 'promised_to_pay' THEN cl.promised_amount ELSE 0 END), 0) AS promised_amount,
                     SUM(CASE WHEN cl.call_status = 'paid' THEN 1 ELSE 0 END) AS paid

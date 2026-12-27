@@ -34,6 +34,8 @@ $breadcrumb = [
 $embedLayout = ($_GET['embed'] ?? '') === '1';
 
 require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/classes/DebtAlert.php';
+$tellsDebt = DebtAlert::allowed();
 
 // Create mysqli connection for PatientManagerMysqli compatibility
 $conn = new mysqli(DB_HOST, DB_USER, DB_PASS, DB_NAME);
@@ -2711,6 +2713,24 @@ if (!empty($nvErr) && !isset($nvErr['full_name']) && !isset($nvErr['phone']) && 
                 <i class="fas fa-times"></i> پاککردنەوە
             </button>
         </div>
+        <?php if ($tellsDebt): ?>
+        <div id="nvDebt" class="nv-debt" role="status" hidden>
+            <i class="fas fa-hand-holding-usd"></i>
+            <div><b></b><span></span></div>
+            <button type="button">پارە وەربگرە / ڕۆژ دیاری بکە</button>
+        </div>
+        <style>
+        .nv-debt { display: flex; align-items: center; gap: 12px; margin-top: 10px; padding: 10px 14px; border: 1px solid #e6cf8b; border-radius: 10px; background: #fff8e1; color: #6b5200; }
+        .nv-debt[hidden] { display: none; }
+        .nv-debt > div { flex: 1; min-width: 0; line-height: 1.7; }
+        .nv-debt b { display: block; font-size: 14px; }
+        .nv-debt span { font-size: 12.5px; }
+        .nv-debt button { padding: 8px 14px; border: 1px solid currentColor; border-radius: 8px; background: #fff; color: inherit; font: inherit; font-size: 12.5px; font-weight: 700; cursor: pointer; }
+        .nv-debt.is-late { background: #fdecea; border-color: #f1a9a0; color: #a61b1b; }
+        .nv-debt.is-today { background: #fff3e0; border-color: #ffb74d; color: #8a4500; }
+        .nv-debt.is-agreed { background: #eef4fb; border-color: #b7cfe8; color: #24507d; }
+        </style>
+        <?php endif; ?>
     </div>
 
     <!-- Two columns on a wide screen: the patient (right), the visit (left). -->
@@ -3647,9 +3667,32 @@ document.addEventListener('DOMContentLoaded', function() {
         if (clearBtn) clearBtn.style.display = 'inline-flex';
         if (searchInput) searchInput.value = `${patient.full_name ?? ''} - ${patient.phone ?? ''}`.trim();
         hideResults();
+        showPatientDebt(patient.id);
     }
 
+    // The patient chosen here owes money: say it now, while they stand at the desk.
+    function showPatientDebt(patientId) {
+        const box = document.getElementById('nvDebt');
+        if (!box) return; // this user is not told about debts
+        box.hidden = true;
+        if (!patientId) return;
+        fetch(`<?= APP_URL ?>/api/debt-alert.php?action=get&patient_id=${encodeURIComponent(patientId)}`, { headers: { 'Accept': 'application/json' } })
+            .then(r => r.json())
+            .then(d => {
+                if (!d.success || !d.alert || !patientIdInput || patientIdInput.value !== String(patientId)) return;
+                box.className = 'nv-debt is-' + d.alert.tone;
+                box.querySelector('b').textContent = 'ئەم نەخۆشە ' + Math.round(d.alert.debt).toLocaleString('en-US') + ' قەرزدارە';
+                box.querySelector('span').textContent = d.alert.lines.map(line => line.text).join(' · ');
+                box.querySelector('button').onclick = () => openDebtWindow(d.alert.id);
+                box.hidden = false;
+            })
+            .catch(() => {});
+    }
+    // After a payment or an agreed day the form stays as it is; only the notice is read again.
+    window.debtWindowDone = () => showPatientDebt(patientIdInput ? patientIdInput.value : 0);
+
     function clearSelection() {
+        showPatientDebt(0);
         if (patientIdInput) patientIdInput.value = '';
         if (conditionsLoadedInput) conditionsLoadedInput.value = '0';
         setDirty(0);
@@ -4589,5 +4632,6 @@ document.addEventListener('DOMContentLoaded', function() {
 // Close mysqli connection
 $conn->close();
 
+if ($tellsDebt) include __DIR__ . '/includes/debt_window.php';
 require_once __DIR__ . '/includes/footer.php';
 ?>

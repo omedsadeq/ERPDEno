@@ -259,11 +259,12 @@ function normalize_localized_digits($value) {
 function read_invoice_intent_from_post() {
     $raw = trim((string)($_POST['payment_intent'] ?? ''));
     $intent = ['payment_intent' => in_array($raw, ['cash', 'debt', 'installment'], true) ? $raw : null];
-    if ($intent['payment_intent'] === 'debt') {
+    // ڕۆژی دانەوە: asked whenever something is left to pay and it is not on
+    // instalments. The send handler works out the amount and drops the day again
+    // when nothing is left.
+    if ($intent['payment_intent'] !== 'installment') {
         $pd = trim((string)($_POST['promised_date'] ?? ''));
-        $intent['promised_date'] = preg_match('/^\d{4}-\d{2}-\d{2}$/', $pd) ? $pd : null;
-        $pa = normalize_localized_digits($_POST['promised_amount'] ?? '');
-        $intent['promised_amount'] = ($pa !== '' && is_numeric($pa)) ? max(0, round((float)$pa, 2)) : null;
+        $intent['promised_date'] = preg_match('/^\d{4}-\d{2}-\d{2}$/', $pd) && $pd >= date('Y-m-d') ? $pd : null;
     }
     // Private remark for the accountant. Separate from the invoice's own
     // `notes`: this one is internal to the doctor/accounting pair and is
@@ -2117,9 +2118,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         // "قەرز" carries what is STILL OWED, not the whole invoice. With a
         // partial payment of 30,000 against 100,000 the promise is 70,000;
         // recording the full 100,000 here would overstate the debt on every
-        // partially settled invoice.
-        if (($intent['payment_intent'] ?? null) === 'debt') {
-            $intent['promised_amount'] = max(0, $invoiceNet - $enteredReceived - $priorBefore);
+        // partially settled invoice. «نەقد / بەشەکی» with something left is the
+        // same debt (CaseInvoice::deriveIntent), so it keeps its day too.
+        if (($intent['payment_intent'] ?? null) !== 'installment') {
+            $stillOwed = max(0, $invoiceNet - $enteredReceived - $priorBefore);
+            $intent['promised_amount'] = $stillOwed > 0.009 ? $stillOwed : null;
+            if ($stillOwed <= 0.009) {
+                $intent['promised_date'] = null;
+            }
         }
 
         // The chair-side amount is a field of THIS treatment invoice. Sending
@@ -8462,6 +8468,14 @@ body.bulk-mode-on .smart-dental-chart .tooth { cursor: cell; }
 .si-finance-hint { padding:2px 4px 0;color:#68788a;font-size:11px;line-height:1.65;text-align:right;direction:rtl; }
 .si-finance-row.is-muted .si-finance-value { color:#68717a; }
 .si-finance-row.is-remaining .si-finance-value { color:#d62828; }
+.si-payday { padding:12px;border:1px solid #cfe0f1;border-radius:10px;background:#f6fafe; }
+.si-payday > label { font-weight:700;color:#24507d; }
+.si-payday-row { display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px; }
+.si-payday-row .form-control { flex:1;min-width:150px; }
+.si-payday-quick { display:flex;flex-wrap:wrap;gap:6px; }
+.si-payday-quick button { padding:6px 12px;border:1px solid #c3d0dc;border-radius:999px;background:#fff;color:#34424e;font:inherit;font-size:12px;cursor:pointer; }
+.si-payday-quick button:hover { border-color:#0078d4; }
+.si-payday-quick button.on { background:#0078d4;border-color:#0078d4;color:#fff; }
 .si-mode-help { margin-top:7px;padding:7px 10px;border-radius:8px;background:#f8fafc;color:#536273;font-size:11.5px;line-height:1.7; }
 .si-installment-box { display:none;margin-top:10px;padding:12px;background:#f0f7ff;border:1px solid #b8d9f5;border-radius:10px; }
 .si-installment-grid { display:grid;grid-template-columns:1fr 1fr;gap:9px; }
@@ -8644,15 +8658,19 @@ function openDeleteInvoiceDialog(invoiceId, invoiceNumber) {
                     </div>
                     <div class="si-mode-help" id="sendIntentHelp"></div>
                 </div>
-                <div class="form-row" id="sendDebtPromiseGroup" style="display:none;gap:10px;">
-                    <div class="form-group" style="flex:1;">
-                        <label>بەرواری بەڵێنکراو (ئارەزوومەندانە)</label>
+                <div class="form-group si-payday" id="sendPayDayGroup" style="display:none;">
+                    <label for="sendPromisedDate">ڕۆژی دانەوە: ئەو <b id="sendPayDayAmount">0</b> دینارەی ماوە کەی دەدات؟</label>
+                    <div class="si-payday-row">
+                        <div class="si-payday-quick" id="sendPayDayQuick">
+                            <button type="button" data-days="7">1 هەفتە</button>
+                            <button type="button" data-days="14">2 هەفتە</button>
+                            <button type="button" data-months="1">1 مانگ</button>
+                            <button type="button" data-months="2">2 مانگ</button>
+                            <button type="button" data-none="1">نازانرێت</button>
+                        </div>
                         <input type="date" name="promised_date" id="sendPromisedDate" class="form-control" min="<?= date('Y-m-d') ?>">
                     </div>
-                    <div class="form-group" style="flex:1;">
-                        <label>بڕی بەڵێنکراو (ئارەزوومەندانە)</label>
-                        <input type="number" name="promised_amount" id="sendPromisedAmount" class="form-control" min="0" step="0.01" placeholder="0">
-                    </div>
+                    <div class="si-mode-help">تا ئەو ڕۆژە پەیوەندی بە نەخۆشەکەوە ناکرێت. ئەگەر نەیدا، سیستەمەکە بیری ژمێریار و پێشوازی دەخاتەوە.</div>
                 </div>
                 <div class="si-installment-box" id="sendInstallmentGroup">
                     <div style="font-weight:800;color:#0d5aa7;margin-bottom:8px;"><i class="fas fa-calendar-check"></i> مەرجەکانی پلانی قیست</div>
@@ -13646,9 +13664,47 @@ function updateSendMoneyPreview() {
     if (receivedInput) receivedInput.max = String(Math.max(0, sendInvoiceFinance.net - sendInvoiceFinance.prior));
     document.getElementById('sendInvoiceGross').textContent = numberFormat(sendInvoiceFinance.gross);
     document.getElementById('sendInvoiceNet').textContent = numberFormat(sendInvoiceFinance.net);
-    document.getElementById('sendInvoiceRemaining').textContent = numberFormat(Math.max(0, sendInvoiceFinance.net - received - sendInvoiceFinance.prior));
+    const left = Math.max(0, sendInvoiceFinance.net - received - sendInvoiceFinance.prior);
+    document.getElementById('sendInvoiceRemaining').textContent = numberFormat(left);
+    // Whatever is left without instalments is a debt, so it gets its day.
+    const intent = document.querySelector('#sendIntentBtns input[name="payment_intent"]:checked');
+    const payDay = document.getElementById('sendPayDayGroup');
+    if (payDay) {
+        payDay.style.display = left > 0.009 && (!intent || intent.value !== 'installment') ? 'block' : 'none';
+        document.getElementById('sendPayDayAmount').textContent = numberFormat(left);
+    }
     updateSendInstallmentPreview();
 }
+
+// ڕۆژی دانەوە of a sent receipt: the quick choices beside its date box.
+function sendPayDayFrom(step) {
+    const d = new Date();
+    if (step.months) {
+        const day = d.getDate();
+        d.setMonth(d.getMonth() + Number(step.months));
+        if (d.getDate() !== day) d.setDate(0); // the last day of a shorter month
+    } else {
+        d.setDate(d.getDate() + Number(step.days));
+    }
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function setSendPayDay(day) {
+    const box = document.getElementById('sendPromisedDate');
+    if (!box) return;
+    box.value = day;
+    document.querySelectorAll('#sendPayDayQuick button').forEach(b => {
+        b.classList.toggle('on', b.dataset.none ? day === '' : sendPayDayFrom(b.dataset) === day);
+    });
+}
+document.addEventListener('DOMContentLoaded', function () {
+    const quick = document.getElementById('sendPayDayQuick');
+    if (!quick) return;
+    quick.addEventListener('click', e => {
+        const b = e.target.closest('button');
+        if (b) setSendPayDay(b.dataset.none ? '' : sendPayDayFrom(b.dataset));
+    });
+    document.getElementById('sendPromisedDate').addEventListener('change', e => setSendPayDay(e.target.value));
+});
 
 // نەقد/قەرز/قیست on the send-invoice dialog. Debt reveals its promise;
 // installment exposes the proposed terms right here unless this case already
@@ -13658,10 +13714,7 @@ function resetSendIntentRadios() {
     if (!btns) return;
     btns.querySelectorAll('input[name="payment_intent"]').forEach(function (r) { r.checked = r.value === 'cash'; });
     btns.querySelectorAll('.si-intent-btn').forEach(function (b) { b.classList.toggle('selected', b.querySelector('input').checked); });
-    const group = document.getElementById('sendDebtPromiseGroup');
-    if (group) group.style.display = 'none';
-    const pd = document.getElementById('sendPromisedDate'); if (pd) pd.value = '';
-    const pa = document.getElementById('sendPromisedAmount'); if (pa) pa.value = '';
+    setSendPayDay(sendPayDayFrom({ months: 1 })); // proposed; «نازانرێت» empties it
     const debt = btns.querySelector('input[value="debt"]');
     const hasReceived = Math.max(sendInvoiceFinance.approved, sendInvoiceFinance.declared) > 0.009;
     if (debt) {
@@ -13674,9 +13727,7 @@ function resetSendIntentRadios() {
 }
 
 function updateSendIntentUI(intent) {
-    const debtGroup = document.getElementById('sendDebtPromiseGroup');
     const installmentGroup = document.getElementById('sendInstallmentGroup');
-    if (debtGroup) debtGroup.style.display = intent === 'debt' ? 'grid' : 'none';
     if (installmentGroup) installmentGroup.style.display = intent === 'installment' && !sendHasExistingInstallment ? 'block' : 'none';
     const received = document.getElementById('sendReceivedAmount');
     if (received) {
@@ -13721,8 +13772,6 @@ document.addEventListener('change', function (e) {
     document.querySelectorAll('#sendIntentBtns .si-intent-btn').forEach(function (b) {
         b.classList.toggle('selected', b.querySelector('input').checked);
     });
-    const group = document.getElementById('sendDebtPromiseGroup');
-    if (group) group.style.display = e.target.value === 'debt' ? 'grid' : 'none';
     updateSendIntentUI(e.target.value);
 });
 

@@ -87,9 +87,18 @@ try {
             // Call finished — free the patient for colleagues
             $debtCollection->releaseLock($patientId, $currentUser['id']);
 
+            // Say when the patient comes back into the list by itself.
+            $message = 'پەیوەندی تۆمارکرا';
+            if ($nextFollowUp === null && in_array($callStatus, ['no_answer', 'busy'], true)) {
+                $again = DebtCollection::daysToNextTry($debtCollection->unansweredDays($patientId));
+                $message .= $again === 1 ? '. سبەی دەگەڕێتەوە لیستەکە' : ". دوای {$again} ڕۆژ دەگەڕێتەوە لیستەکە";
+            } elseif ($callStatus === 'wrong_number') {
+                $message .= '. تا ژمارەکە ڕاست نەکرێتەوە ناگەڕێتەوە لیستەکە';
+            }
+
             echo json_encode([
                 'success' => true,
-                'message' => 'پەیوەندی تۆمارکرا',
+                'message' => $message,
                 'log_id' => $logId,
                 'call_status' => $callStatus
             ], JSON_UNESCAPED_UNICODE);
@@ -114,7 +123,8 @@ try {
                     'name' => $next['patient_name'],
                     'phone' => $next['phone'] ?? '',
                     'debt' => (float)$next['total_debt'],
-                    'priority' => DebtCollection::callPriority($next)
+                    'priority' => DebtCollection::callPriority($next),
+                    'reason' => DebtCollection::callReasonText($next),
                 ]
             ], JSON_UNESCAPED_UNICODE);
             break;

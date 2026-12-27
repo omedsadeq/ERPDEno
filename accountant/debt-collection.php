@@ -101,15 +101,23 @@ $dcUrl = function (array $query = []) use ($doctorFilter) {
     return APP_URL . '/accountant/debt-collection.php' . ($query !== '' ? '?' . htmlspecialchars($query) : '');
 };
 $debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter, (string)($_GET['work'] ?? ''));
+$visitFilter = (string)($_GET['visit'] ?? '');
+if (isset(DebtCollection::VISIT_FILTERS[$visitFilter])) {
+    $debtors = array_values(array_filter($debtors, fn($d) => DebtCollection::visitMatches($d, $visitFilter)));
+}
 $callStatusLabels = DebtCollection::getCallStatusLabels();
 $callStatusColors = DebtCollection::getCallStatusColors();
 
+// Why each patient is to be called today ('' = not today): one rule for this
+// page, its print, the side menu's badge and «دەستپێکردنی کار».
+$todayStr = date('Y-m-d');
+$callReasons = [];
+foreach ($debtors as $d) {
+    $callReasons[(int)$d['patient_id']] = DebtCollection::callReason($d);
+}
 // Follow-ups due today or earlier — the same patients counted by the sidebar
 // notification badge, so the user can see exactly WHO needs a call
-$todayStr = date('Y-m-d');
-$followUpDueList = array_values(array_filter($debtors, function ($d) use ($todayStr) {
-    return !empty($d['next_follow_up']) && substr($d['next_follow_up'], 0, 10) <= $todayStr;
-}));
+$followUpDueList = array_values(array_filter($debtors, [DebtCollection::class, 'followUpCame']));
 $followUpDueIds = array_column($followUpDueList, 'patient_id');
 
 // Broken promises + active promises (waiting list) — shared logic in DebtCollection
@@ -141,6 +149,14 @@ if ($queueMode) {
         $pb = $queuePriority($b);
         return $pa === $pb ? ($b['total_debt'] <=> $a['total_debt']) : ($pa <=> $pb);
     });
+}
+// «لیستی ئەمڕۆ» by reason: how many of each, and only one of them when chosen
+$reasonCounts = $queueMode ? array_count_values(array_map(fn($d) => $callReasons[(int)$d['patient_id']], $debtors)) : [];
+$reasonFilter = (string)($_GET['reason'] ?? '');
+if ($queueMode && isset($reasonCounts[$reasonFilter])) {
+    $debtors = array_values(array_filter($debtors, fn($d) => $callReasons[(int)$d['patient_id']] === $reasonFilter));
+} else {
+    $reasonFilter = '';
 }
 $queueRemaining = count(array_filter($debtors, function ($d) use ($todayStr, $queuePriority) {
     return $queuePriority($d) > 0
@@ -235,23 +251,31 @@ $waNumber = function ($phone) {
 
 /* The debt stands beside the name, so it is on the screen at every width */
 .dc-table .cell-debt { white-space: nowrap; }
+.dc-table .patient-info { min-width: 170px; }
 .dc-table .cell-debt .dc-sub, .dc-table .cell-total .dc-sub { white-space: normal; max-width: 120px; }
 
 /* Hide secondary columns as the screen narrows (actions stay) */
 @media (max-width: 1950px) {
     .dc-table th { white-space: normal; }
     .dc-table .dc-actions { flex-wrap: wrap; width: 124px; }
+    .dc-table .cell-paid { display: none; }
+    .dc-table th, .dc-table td { padding-left: 7px; padding-right: 7px; }
 }
 @media (max-width: 1600px) {
     .dc-table .cell-note, .dc-table .cell-type { display: none; }
-}
-@media (max-width: 1450px) {
+    .dc-table .patient-info { min-width: 160px; }
     .dc-table th, .dc-table td { padding-left: 5px; padding-right: 5px; }
     .dc-table .dc-sub { white-space: normal; max-width: 78px; }
+    .dc-table .cell-last-call { max-width: 76px; }
+    .dc-table .cell-last-call .call-badge { white-space: normal; line-height: 1.5; border-radius: 10px; }
+}
+@media (max-width: 1450px) {
+    .dc-table .cell-total { display: none; }
+    .dc-table .patient-info { min-width: 145px; }
     .dc-table .dc-doctors { min-width: 90px; }
 }
 @media (max-width: 1050px) {
-    .dc-table .cell-total, .dc-table .cell-paid, .dc-table .cell-last-pay { display: none; }
+    .dc-table .cell-last-pay { display: none; }
 }
 @media (max-width: 850px) {
     .dc-table .cell-no { display: none; }
@@ -302,6 +326,27 @@ $waNumber = function ($phone) {
     padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
     background: #f39c12; color: #fff; margin-right: 4px; white-space: nowrap;
 }
+
+/* Why this patient is called today, and when they come */
+.dc-reason {
+    display: inline-block; margin-top: 3px; padding: 1px 8px; border-radius: 6px; max-width: 230px;
+    font-size: 11px; font-weight: 600; line-height: 1.7; white-space: normal;
+    color: var(--reason); background: color-mix(in srgb, var(--reason) 9%, #fff);
+}
+.dc-visit { font-size: 11px; color: #1565c0; line-height: 1.7; }
+.dc-reasons { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.dc-reasons a {
+    padding: 5px 11px; border: 1px solid #dfe3e7; border-radius: 999px; background: #fff;
+    font-size: 12px; font-weight: 700; color: var(--reason, #444); text-decoration: none;
+}
+.dc-reasons a.active { background: var(--reason, #444); border-color: var(--reason, #444); color: #fff; }
+.dc-due { border: 0; padding: 0; background: none; font: inherit; text-align: right; cursor: pointer; }
+.dc-due.empty { font-size: 11.5px; color: #1565c0; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap; }
+.debt-type-badge.late { background: #fdecea; color: #a61b1b; }
+.debt-type-badge.promise { background: #e3f2fd; color: #1565c0; }
+.dc-day-quick { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.dc-day-quick button { padding: 4px 10px; border: 1px solid #e3cf9f; border-radius: 999px; background: #fff; font: inherit; font-size: 12px; color: #6b5200; cursor: pointer; }
+.dc-day-quick button:hover { background: #fff3d6; }
 
 /* Today's queue */
 .queue-chip {
@@ -541,7 +586,7 @@ $waNumber = function ($phone) {
         </div>
         <?php else: ?>
         <a class="queue-chip" href="<?= $dcUrl(['queue' => 'today']) ?>"
-           title="لە <?= count($debtors) ?> قەرزدار، <?= $queueSize ?> دەبێت ئەمڕۆ پەیوەندییان پێوە بکرێت. ئەوانی تر یان بەڵێنی پارەدانیان داوە، یان پێشتر پەیوەندییان پێوە کراوە، یان لە لیستی پەیوەندی لابراون.">
+           title="لە <?= count($debtors) ?> قەرزدار، <?= $queueSize ?> دەبێت ئەمڕۆ پەیوەندییان پێوە بکرێت. ئەوانی تر یان ڕۆژی دانەوەیان هێشتا نەهاتووە، یان بەم دواییە پەیوەندییان پێوە کراوە، یان ئێستا لە کلینیکن، یان لە لیستی پەیوەندی لابراون.">
             <i class="fas fa-phone-volume"></i> لیستی ئەمڕۆ (<?= $queueSize ?>)
         </a>
         <?php endif; ?>
@@ -585,6 +630,15 @@ $waNumber = function ($phone) {
         <?php endif; ?>
     </div>
     <?php endif; ?>
+    <?php if ($queueMode && $reasonCounts): ?>
+    <!-- لیستی ئەمڕۆ, by why they are called -->
+    <div class="dc-reasons">
+        <a class="<?= $reasonFilter === '' ? 'active' : '' ?>" href="<?= $dcUrl(['queue' => 'today']) ?>">هەموو (<?= array_sum($reasonCounts) ?>)</a>
+        <?php foreach (DebtCollection::CALL_REASONS as $code => [$label, $color]): if (empty($reasonCounts[$code])) continue; ?>
+        <a class="<?= $reasonFilter === $code ? 'active' : '' ?>" style="--reason:<?= $color ?>;" href="<?= $dcUrl(['queue' => 'today', 'reason' => $code]) ?>"><?= $label ?> (<?= $reasonCounts[$code] ?>)</a>
+        <?php endforeach; ?>
+    </div>
+    <?php endif; ?>
     <!-- Toolbar -->
     <form method="GET" class="dc-toolbar">
         <div class="search-box">
@@ -616,6 +670,14 @@ $waNumber = function ($phone) {
             <option value="called_today" <?= $callFilter === 'called_today' ? 'selected' : '' ?>>ئەمڕۆ پەیوەندی کراو</option>
             <option value="overdue_call" <?= $callFilter === 'overdue_call' ? 'selected' : '' ?>>زیاتر لە مانگ پەیوەندی نەکراو</option>
             <option value="follow_up_today" <?= $callFilter === 'follow_up_today' ? 'selected' : '' ?>>پەیگیری ئەمڕۆ</option>
+            <option value="no_answer" <?= $callFilter === 'no_answer' ? 'selected' : '' ?>>وەڵامی نەداوەتەوە</option>
+            <option value="wrong_number" <?= $callFilter === 'wrong_number' ? 'selected' : '' ?>>ژمارەی مۆبایلی هەڵەیە</option>
+        </select>
+        <select name="visit" title="بەپێی هاتنی نەخۆش بۆ کلینیک">
+            <option value="">هاتن و مەوعید: هەموو</option>
+            <?php foreach (DebtCollection::VISIT_FILTERS as $code => $label): ?>
+            <option value="<?= $code ?>" <?= $visitFilter === $code ? 'selected' : '' ?>><?= $label ?></option>
+            <?php endforeach; ?>
         </select>
         <select name="debt_type">
             <option value="">هەموو جۆری قەرز</option>
@@ -687,12 +749,6 @@ $waNumber = function ($phone) {
                 <?php foreach ($debtors as $i => $debtor):
                     $installmentDebt = max(0, (float) ($debtor['installment_debt'] ?? 0));
                     $normalDebt = max(0, (float) ($debtor['normal_debt'] ?? 0));
-                    $nextInstallmentDate = $debtor['next_installment_due_date'] ?? null;
-                    $overdueInstallments = intval($debtor['overdue_installments'] ?? 0);
-                    $dueTodayInstallments = intval($debtor['due_today_installments'] ?? 0);
-                    $installmentTimeClass = 'installment';
-                    $installmentTimeIcon = 'fa-calendar-alt';
-                    $installmentTimeLabel = 'قیستی داهاتوو';
                     if ($installmentDebt > 0 && $normalDebt > 0) {
                         $debtTypeClass = 'mixed';
                         $debtTypeIcon = 'fa-layer-group';
@@ -706,58 +762,9 @@ $waNumber = function ($phone) {
                         $debtTypeIcon = 'fa-file-invoice-dollar';
                         $debtTypeLabel = 'قەرزی ئاسایی';
                     }
-                    if ($installmentDebt > 0) {
-                        if ($overdueInstallments > 0) {
-                            $installmentTimeClass = 'normal';
-                            $installmentTimeIcon = 'fa-exclamation-circle';
-                            $installmentTimeLabel = 'قیستی دواکەوتوو';
-                        } elseif ($dueTodayInstallments > 0) {
-                            $installmentTimeClass = 'mixed';
-                            $installmentTimeIcon = 'fa-calendar-day';
-                            $installmentTimeLabel = 'قیستی ئەمڕۆ';
-                        } else {
-                            $installmentTimeClass = 'installment';
-                            $installmentTimeIcon = 'fa-calendar-alt';
-                            $installmentTimeLabel = 'قیستی داهاتوو';
-                        }
-                    }
-
-                    $normalDueDate = $debtor['next_normal_due_date'] ?? null;
-                    $normalDueAmount = max(0, (float) ($debtor['normal_due_amount'] ?? $normalDebt));
-                    $installmentDueAmount = max(0, (float) ($debtor['overdue_installment_amount'] ?? 0));
-                    if ($installmentDueAmount <= 0) {
-                        $installmentDueAmount = max(0, (float) ($debtor['next_installment_amount'] ?? 0));
-                    }
-
-                    $nextDueDate = $debtor['next_due_date'] ?? null;
-                    $useInstallmentDue = $installmentDebt > 0
-                        && $nextInstallmentDate
-                        && (!$normalDueDate || $nextInstallmentDate <= $normalDueDate);
-
-                    if ($useInstallmentDue) {
-                        $dueSourceClass = $installmentTimeClass;
-                        $dueSourceIcon = $installmentTimeIcon;
-                        $dueSourceLabel = $installmentTimeLabel;
-                        $dueAmount = $installmentDueAmount;
-                        $nextDueDate = $nextDueDate ?: $nextInstallmentDate;
-                    } elseif ($normalDueDate) {
-                        $dueSourceClass = 'normal';
-                        $dueSourceIcon = 'fa-calendar-check';
-                        $dueSourceLabel = 'قەرزی ئاسایی';
-                        $dueAmount = $normalDueAmount;
-                        $nextDueDate = $nextDueDate ?: $normalDueDate;
-                    } elseif ($nextInstallmentDate) {
-                        $dueSourceClass = $installmentTimeClass;
-                        $dueSourceIcon = $installmentTimeIcon;
-                        $dueSourceLabel = $installmentTimeLabel;
-                        $dueAmount = $installmentDueAmount;
-                        $nextDueDate = $nextInstallmentDate;
-                    } else {
-                        $dueSourceClass = 'normal';
-                        $dueSourceIcon = 'fa-calendar-check';
-                        $dueSourceLabel = 'قەرزی ئاسایی';
-                        $dueAmount = 0;
-                    }
+                    $due = DebtCollection::nextDue($debtor);
+                    $reason = $callReasons[(int)$debtor['patient_id']];
+                    $reasonText = DebtCollection::callReasonText($debtor);
                     // Determine row color class
                     $rowClass = 'row-normal';
                     if (!empty($debtor['last_call_date'])) {
@@ -792,23 +799,20 @@ $waNumber = function ($phone) {
                         . '. بڕی قەرزی ماوەت: ' . number_format($debtor['total_debt'])
                         . ' دینار. تکایە بۆ پارەدان سەردانمان بکە یان پەیوەندیمان پێوە بکە. سوپاس.';
                 ?>
-                <tr class="<?= $rowClass ?>" id="row-<?= $debtor['patient_id'] ?>">
+                <tr class="<?= $rowClass ?>" id="row-<?= $debtor['patient_id'] ?>" data-reason="<?= htmlspecialchars($reasonText) ?>">
                     <td class="cell-no"><?= $i + 1 ?></td>
                     <td>
                         <div class="patient-info">
                             <span class="patient-name">
                                 <?= htmlspecialchars($debtor['patient_name']) ?>
-                                <?php if ($isFollowUpDue): ?>
-                                <span class="fu-name-badge"><i class="fas fa-bell"></i> بەدواداچوون</span>
-                                <?php endif; ?>
-                                <?php if ($isBrokenPromise): ?>
-                                <span class="bp-name-badge" title="بەڵێنی <?= number_format((float)($debtor['promised_amount'] ?? 0)) ?> لە <?= htmlspecialchars(substr($debtor['promised_date'], 0, 10)) ?> جێبەجێ نەکرا">
+                                <?php if ($isBrokenPromise && $reason !== 'broken'): // called about it lately ?>
+                                <span class="bp-name-badge" title="<?= htmlspecialchars(DebtCollection::promiseText($debtor)) ?>">
                                     <i class="fas fa-handshake-slash"></i> بەڵێنی شکاو
                                 </span>
                                 <?php endif; ?>
                                 <?php if ($isActivePromise): ?>
-                                <span class="ap-name-badge" title="بەڵێنی <?= number_format((float)($debtor['promised_amount'] ?? 0)) ?> — چاوەڕوانە تا ئەو بەروارە">
-                                    <i class="fas fa-handshake"></i> بەڵێن: <?= htmlspecialchars(substr($debtor['promised_date'], 0, 10)) ?>
+                                <span class="ap-name-badge" title="<?= htmlspecialchars(DebtCollection::promiseText($debtor)) ?>">
+                                    <i class="fas fa-handshake"></i> بەڵێن: <?= date('Y/m/d', strtotime($debtor['promised_date'])) ?>
                                 </span>
                                 <?php endif; ?>
                                 <?php if ($isOptOut): ?>
@@ -816,6 +820,15 @@ $waNumber = function ($phone) {
                                 <?php endif; ?>
                             </span>
                             <span class="patient-code"><?= htmlspecialchars($debtor['patient_code']) ?></span>
+                            <?php if ($debtor['in_clinic']): ?>
+                            <span class="dc-visit"><i class="fas fa-clinic-medical"></i> ئێستا لە کلینیکە</span>
+                            <?php elseif ($debtor['next_visit'] && $reason !== 'visit'): // that reason names the appointment itself ?>
+                            <span class="dc-visit" title="<?= htmlspecialchars((string)$debtor['next_visit_doctor']) ?>"><i class="fas fa-calendar-day"></i>
+                                مەوعید: <?= date('Y/m/d', strtotime($debtor['next_visit'])) ?><?= $debtor['visit_promised'] ? ' · ' . number_format($debtor['visit_promised']) . ' دەهێنێت' : '' ?></span>
+                            <?php endif; ?>
+                            <?php if ($reason !== '' && $reason !== 'never'): // «پەیوەندی نەکراوە» is already in its own column ?>
+                            <span class="dc-reason" style="--reason:<?= DebtCollection::CALL_REASONS[$reason][1] ?>;"><?= htmlspecialchars($reasonText) ?></span>
+                            <?php endif; ?>
                         </div>
                     </td>
                     <td class="cell-debt">
@@ -850,23 +863,21 @@ $waNumber = function ($phone) {
                         <?php endif; ?>
                     </td>
                     <td>
-                        <?php if ($nextDueDate): ?>
-                        <div class="debt-type-cell">
-                            <span class="debt-type-badge <?= $dueSourceClass ?>">
-                                <i class="fas <?= $dueSourceIcon ?>"></i> <?= $dueSourceLabel ?>
+                        <?php if ($due): ?>
+                        <button type="button" class="dc-due debt-type-cell" onclick="openDebtWindow(<?= (int)$debtor['patient_id'] ?>)" title="گۆڕینی ڕۆژی دانەوە">
+                            <span class="debt-type-badge <?= $due['late'] ? 'late' : $due['kind'] ?>"><?= $due['label'] ?></span>
+                            <span class="debt-breakdown">
+                                <span>بەروار: <?= date('Y/m/d', strtotime($due['date'])) ?></span>
+                                <?php if ($due['amount'] > 0): ?>
+                                <span>بڕ: <?= number_format($due['amount']) ?></span>
+                                <?php endif; ?>
+                                <?php if ($due['number']): ?>
+                                <span>ژمارەی قیست: <?= $due['number'] ?></span>
+                                <?php endif; ?>
                             </span>
-                            <div class="debt-breakdown">
-                                <span>بەروار: <?= date('Y/m/d', strtotime($nextDueDate)) ?></span>
-                                <?php if ($dueAmount > 0): ?>
-                                <span>بڕ: <?= number_format($dueAmount) ?></span>
-                                <?php endif; ?>
-                                <?php if ($useInstallmentDue && !empty($debtor['next_installment_number'])): ?>
-                                <span>ژمارەی قیست: <?= intval($debtor['next_installment_number']) ?></span>
-                                <?php endif; ?>
-                            </div>
-                        </div>
+                        </button>
                         <?php else: ?>
-                            <span style="font-size:12px;color:#ccc;">—</span>
+                            <button type="button" class="dc-due empty" onclick="openDebtWindow(<?= (int)$debtor['patient_id'] ?>)">ڕۆژێک دیاری بکە</button>
                         <?php endif; ?>
                     </td>
                     <td>
@@ -885,7 +896,7 @@ $waNumber = function ($phone) {
                     <td class="cell-total">
                         <span class="amount-total"><?= number_format($debtor['total_amount']) ?></span>
                         <?php if ($debtor['discount'] > 0.009): ?>
-                        <span class="dc-sub" title="ئەم کۆیە دوای داشکاندنە">دوای داشکاندنی <?= number_format($debtor['discount']) ?></span>
+                        <span class="dc-sub" title="ئەم کۆیە دوای داشکاندنە">داشکاندن: <?= number_format($debtor['discount']) ?></span>
                         <?php endif; ?>
                         <?php if ($debtor['unapproved'] > 0.009): ?>
                         <span class="dc-sub" title="وەسڵێک کە هێشتا ژمێریاری پەسەندی نەکردووە؛ لەم کۆیە و لە ماوەی قەرزدا نییە">پەسەندنەکراو: <?= number_format($debtor['unapproved']) ?></span>
@@ -927,7 +938,7 @@ $waNumber = function ($phone) {
                             <div style="font-size:11px;color:#999;margin-top:3px;"><?= date('Y/m/d', strtotime($debtor['last_call_date'])) ?></div>
                             <?php endif; ?>
                         <?php else: ?>
-                            <span style="font-size:12px;color:#ccc;">پەیوەندی نەکراوە</span>
+                            <span style="font-size:12px;color:#8a8f98;">پەیوەندی نەکراوە</span>
                         <?php endif; ?>
                     </td>
                     <td class="cell-note">
@@ -961,9 +972,15 @@ $waNumber = function ($phone) {
                                 <i class="fab fa-whatsapp"></i>
                             </a>
                             <?php endif; ?>
-                            <a class="dc-btn dc-btn-pay" href="<?= APP_URL ?>/patients/view.php?id=<?= $debtor['patient_id'] ?>" title="پڕۆفایل و پارەدان">
+                            <?php if ($isAdmin || $isAccountant): ?>
+                            <button type="button" class="dc-btn dc-btn-pay" onclick="openDebtWindow(<?= (int)$debtor['patient_id'] ?>)" title="قەرزەکە، وەرگرتنی پارە و ڕۆژی دانەوە">
                                 <i class="fas fa-money-bill-wave"></i>
+                            </button>
+                            <?php else: ?>
+                            <a class="dc-btn dc-btn-pay" href="<?= APP_URL ?>/patients/view.php?id=<?= $debtor['patient_id'] ?>" title="لاپەڕەی نەخۆش">
+                                <i class="fas fa-user"></i>
                             </a>
+                            <?php endif; ?>
                             <button type="button" class="dc-btn dc-btn-history" onclick="openHistoryModal(<?= $debtor['patient_id'] ?>, '<?= htmlspecialchars(addslashes($debtor['patient_name'])) ?>')">
                                 <i class="fas fa-history"></i>
                             </button>
@@ -994,6 +1011,7 @@ $waNumber = function ($phone) {
                 <div style="font-size:13px;color:#e74c3c;margin-top:4px;">
                     ماوەی قەرز: <strong id="callModalDebtAmount"></strong>
                 </div>
+                <div id="callModalReason" style="font-size:12.5px;color:#444;margin-top:4px;line-height:1.7;"></div>
                 <div style="font-size:14px;margin-top:6px;" id="callModalPhoneWrap">
                     <a id="callModalPhoneLink" href="#" class="phone-link" style="font-size:15px;font-weight:700;">
                         <i class="fas fa-phone"></i> <span id="callModalPhone"></span>
@@ -1019,6 +1037,12 @@ $waNumber = function ($phone) {
                 </div>
                 <div class="dc-form-group" style="margin-bottom:0;">
                     <label><i class="fas fa-calendar-check"></i> بەرواری بەڵێن</label>
+                    <div class="dc-day-quick" id="callDayQuick">
+                        <button type="button" data-days="1">سبەی</button>
+                        <button type="button" data-days="7">1 هەفتە</button>
+                        <button type="button" data-days="14">2 هەفتە</button>
+                        <button type="button" data-months="1">1 مانگ</button>
+                    </div>
                     <input type="date" id="callPromisedDate" min="<?= date('Y-m-d') ?>">
                 </div>
             </div>
@@ -1111,7 +1135,7 @@ async function startCalling() {
             return;
         }
         startMode = true;
-        openCallModal(d.patient.id, d.patient.name, d.patient.debt, d.patient.phone, true);
+        openCallModal(d.patient.id, d.patient.name, d.patient.debt, d.patient.phone, true, d.patient.reason);
         if (document.getElementById('row-' + d.patient.id)) flashRow(d.patient.id);
         refreshLocks();
     } catch (e) {
@@ -1161,10 +1185,11 @@ function updateRowAfterCall(patientId, status, note, promisedDate) {
     const nameCell = row.querySelector('.patient-name');
     if (nameCell) {
         nameCell.querySelectorAll('.fu-name-badge, .bp-name-badge, .ap-name-badge, .lock-badge').forEach(b => b.remove());
+        row.querySelectorAll('.dc-reason').forEach(b => b.remove());
         if (status === 'promised_to_pay' && promisedDate) {
             const badge = document.createElement('span');
             badge.className = 'ap-name-badge';
-            badge.innerHTML = '<i class="fas fa-handshake"></i> بەڵێن: ' + promisedDate;
+            badge.innerHTML = '<i class="fas fa-handshake"></i> بەڵێن: ' + promisedDate.replaceAll('-', '/');
             nameCell.appendChild(badge);
         }
     }
@@ -1228,7 +1253,7 @@ setInterval(refreshLiveStatus, 20000);
 document.addEventListener('DOMContentLoaded', refreshLiveStatus);
 <?php endif; ?>
 
-function openCallModal(patientId, patientName, debtAmount, phone, fromQueue) {
+function openCallModal(patientId, patientName, debtAmount, phone, fromQueue, reason) {
     currentCallPatient = patientId;
     callSubmitted = false;
     if (!fromQueue) {
@@ -1259,6 +1284,8 @@ function openCallModal(patientId, patientName, debtAmount, phone, fromQueue) {
     document.getElementById('callModalPatientId').value = patientId;
     document.getElementById('callModalPatientName').textContent = patientName;
     document.getElementById('callModalDebtAmount').textContent = Number(debtAmount).toLocaleString('en');
+    const row = document.getElementById('row-' + patientId);
+    document.getElementById('callModalReason').textContent = reason || (row ? row.dataset.reason : '') || '';
     document.getElementById('callStatus').value = 'no_answer';
     document.getElementById('callReportNote').value = '';
     document.getElementById('callNextFollowUp').value = '';
@@ -1267,6 +1294,11 @@ function openCallModal(patientId, patientName, debtAmount, phone, fromQueue) {
     togglePromiseFields();
     document.getElementById('callModal').classList.add('show');
 }
+
+document.getElementById('callDayQuick').addEventListener('click', e => {
+    const button = e.target.closest('button');
+    if (button) document.getElementById('callPromisedDate').value = debtDayFrom(button);
+});
 
 // Promise inputs appear only when the outcome is "promised to pay"
 function togglePromiseFields() {
@@ -1408,13 +1440,17 @@ async function loadHistory(patientId) {
             html += '<span class="history-date">' + dateStr + '</span>';
             html += '</div>';
             if (log.called_by_name) {
-                html += '<div class="history-caller"><i class="fas fa-user"></i> ' + log.called_by_name + '</div>';
+                html += '<div class="history-caller"><i class="fas fa-user"></i> ' + escapeHtml(log.called_by_name) + (log.channel === 'desk' ? ' · لە کلینیک' : '') + '</div>';
+            }
+            if (log.promised_date) {
+                html += '<div style="font-size:12px;color:#8a5a00;margin-top:4px;"><i class="fas fa-handshake"></i> بەڵێن: ' + log.promised_date.slice(0, 10).replaceAll('-', '/')
+                    + (Number(log.promised_amount) > 0 ? ' · ' + Number(log.promised_amount).toLocaleString('en') : '') + '</div>';
             }
             if (log.report_note) {
                 html += '<div class="history-note">' + escapeHtml(log.report_note) + '</div>';
             }
             if (log.next_follow_up) {
-                html += '<div style="font-size:12px;color:#3498db;margin-top:4px;"><i class="fas fa-calendar-check"></i> پەیگیری: ' + log.next_follow_up + '</div>';
+                html += '<div style="font-size:12px;color:#3498db;margin-top:4px;"><i class="fas fa-calendar-check"></i> پەیگیری: ' + log.next_follow_up.slice(0, 10).replaceAll('-', '/') + '</div>';
             }
             html += '</div>';
         });
@@ -1449,4 +1485,5 @@ document.addEventListener('keydown', function(e) {
 });
 </script>
 
+<?php include __DIR__ . '/../includes/debt_window.php'; ?>
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

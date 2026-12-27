@@ -12,6 +12,7 @@ require_once __DIR__ . '/classes/Appointment.php';
 require_once __DIR__ . '/classes/Patient.php';
 require_once __DIR__ . '/classes/Notification.php';
 require_once __DIR__ . '/classes/VisitDoctorSync.php';
+require_once __DIR__ . '/classes/DebtAlert.php';
 
 // Initialize
 $db = Database::getInstance();
@@ -608,6 +609,11 @@ if ($selectedCallStatus === 'called') {
         fn($a) => empty($a['called_to_center_at'])
     ));
 }
+
+// Who of these patients owes money and what was agreed (action.debt_alert)
+$debtAlerts = DebtAlert::allowed()
+    ? DebtAlert::forPatients(array_column($appointments, 'patient_id'), $auth->isRestrictedDoctor() ? (int)$currentUser['id'] : null)
+    : [];
 
 // A list of many days shows the date column and a heading row per day
 $aptManyDays = in_array($viewMode, ['week', 'month', 'upcoming'], true);
@@ -2325,7 +2331,9 @@ function aptPickDate(e, label) {
                             </td>
                             <td style="font-size: 12px;">
                                 <?php $aptDebt = max(0, (float)($apt['total_debt'] ?? 0)); ?>
-                                <?php if ($aptDebt > 0): ?>
+                                <?php if (isset($debtAlerts[$apt['patient_id']])): ?>
+                                    <?= DebtAlert::chip($debtAlerts[$apt['patient_id']]) ?>
+                                <?php elseif ($aptDebt > 0): ?>
                                     <span style="color:#c62828; font-weight:600;"><?= number_format($aptDebt) ?></span>
                                 <?php else: ?>
                                     <span style="color:#9aa7b3; font-size:11px;">بێ قەرز</span>
@@ -5140,4 +5148,5 @@ document.addEventListener('DOMContentLoaded', function () {
     <?php
 }
 ?>
+<?php if ($debtAlerts) include __DIR__ . '/includes/debt_window.php'; ?>
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

@@ -313,6 +313,9 @@ $buildUrl = function ($extra = []) {
                             <span class="cr-badge" style="background:<?= $callStatusColors[$log['call_status']] ?? '#999' ?>;">
                                 <?= $callStatusLabels[$log['call_status']] ?? $log['call_status'] ?>
                             </span>
+                            <?php if (($log['channel'] ?? 'phone') === 'desk'): ?>
+                            <div style="font-size:10.5px;color:#666;" title="لە کلینیک گوتراوە، وەک پەیوەندی ناژمێردرێت">لە کلینیک، بەبێ تەلەفۆن</div>
+                            <?php endif; ?>
                         </td>
                         <td style="white-space:nowrap;">
                             <?php // a promise may have an amount without a date — still show it,
