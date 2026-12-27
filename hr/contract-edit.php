@@ -94,6 +94,13 @@ if ($error !== null) {
     $f['clauses'] = array_values(array_filter(array_map('strval', (array)($_POST['clauses'] ?? [])), fn($s) => trim($s) !== '')) ?: $f['clauses'];
     $f['show_meta'] = !empty($_POST['show_meta']) ? 1 : 0;
 }
+// the ready list, with the words this contract or the profile already has when they are not on it
+$titles = (new HrJobTitle())->names();
+foreach ([(string)($f['position'] ?? ''), (string)$profile['position']] as $own) {
+    if ($own !== '' && !in_array($own, $titles, true)) {
+        $titles[] = $own;
+    }
+}
 $type = $f['duration_type'] ?? 'annual';
 $months = (int)($f['duration_months'] ?? 12) ?: 12;
 $years = (int)($f['duration_years'] ?? max(1, intdiv($months, 12)));
@@ -207,7 +214,13 @@ hr_flash_render();
     <div class="hr-sheet">
         <div class="hr-sheet-h"><i class="fas fa-briefcase"></i> کار و مووچە</div>
         <div class="hr-formgrid">
-            <div class="form-group"><label class="form-label">ناونیشانی کار <small>(خاڵی ١)</small></label><input type="text" name="position" class="form-control" maxlength="150" value="<?= $v('position') ?>"></div>
+            <div class="form-group"><label class="form-label" for="gkPosition">ناونیشانی کار <small>(خاڵی ١)</small></label>
+                <div class="gk-inline"><select name="position" id="gkPosition" class="form-control">
+                    <option value="">— هەڵبژێرە —</option>
+                    <?php foreach ($titles as $title): ?><option value="<?= hr_esc($title) ?>" <?= $title === (string)($f['position'] ?? '') ? 'selected' : '' ?>><?= hr_esc($title) ?></option><?php endforeach; ?>
+                </select>
+                <button type="button" class="btn btn-subtle btn-sm" id="gkNewTitle" data-url="<?= hr_esc(APP_URL . '/hr/job-titles.php') ?>" title="ناونیشانێکی نوێ بۆ لیستەکە"><i class="fas fa-plus"></i></button></div>
+                <div class="form-hint"><a href="<?= hr_esc(APP_URL . '/hr/job-titles.php') ?>" target="_blank">بەڕێوەبردنی لیستی ناونیشانەکان</a></div></div>
             <div class="form-group"><label class="form-label">مووچەی مانگانە (IQD) <small>(خاڵی ٢)</small></label><input type="text" name="salary" class="form-control" dir="ltr" inputmode="decimal" value="<?= $num('salary') ?>" data-money></div>
             <div class="form-group"><label class="form-label">کاتژمێری کاری مانگانە</label><input type="text" name="hours" class="form-control" dir="ltr" inputmode="decimal" value="<?= $num('hours') ?>">
                 <?php if (HrContract::monthlyHours($emp) > 0): ?><div class="form-hint">بەپێی شەفتەکەی: <?= HrContract::monthlyHours($emp) ?> کاتژمێر</div><?php endif; ?></div>
@@ -300,6 +313,21 @@ $customJS = $gkEdJs . <<<'JS'
         const s = parseFloat(plain(val('salary').value)), h = parseFloat(plain(val('hours').value));
         if (!(s > 0 && h > 0)) { alert('سەرەتا مووچە و کاتژمێری کار بنووسە'); return; }
         val('hourly_rate').value = money(Math.round(s / h));
+        window.gkRefreshPreview();
+    });
+    // a post missing from the list: added to it and picked, without leaving the form
+    document.getElementById('gkNewTitle').addEventListener('click', async e => {
+        const title = (prompt('ناونیشانی نوێی کار بنووسە (دەچێتە لیستی ناونیشانەکان):') || '').trim();
+        if (!title) return;
+        const fd = new FormData();
+        fd.set('action', 'save'); fd.set('title', title); fd.set('csrf_token', val('csrf_token').value);
+        let j;
+        try {
+            j = await (await fetch(e.target.closest('button').dataset.url, { method: 'POST', body: fd, credentials: 'same-origin', headers: { 'X-Requested-With': 'fetch' } })).json();
+        } catch (err) { j = { ok: false, error: 'ناونیشانەکە پاشەکەوت نەکرا، دووبارە هەوڵ بدەرەوە' }; }
+        if (!j.ok) { alert(j.error); return; }
+        val('position').add(new Option(j.title, j.title));
+        val('position').value = j.title;
         window.gkRefreshPreview();
     });
     document.getElementById('gkFromProfile').addEventListener('click', () => {

@@ -6,7 +6,8 @@
  * off, renew, end, delete a draft.
  *
  * The cards count what needs attention (ending soon, ended, drafts); the
- * list filters by state and searches by name or number; active employees
+ * list filters by state and by post (ناونیشانی کار, the ready list of
+ * hr/job-titles.php) and searches by name or number; active employees
  * without a contract in force are listed so none is forgotten.
  *
  * hr.contracts.view to read, hr.contracts.manage to act.
@@ -101,10 +102,16 @@ foreach ($rows as &$r) {
 unset($r);
 $filter = (string)($_GET['state'] ?? '');
 $q = trim((string)($_GET['q'] ?? ''));
-$shown = array_values(array_filter($rows, function ($r) use ($filter, $q) {
+// by post: a title of the list, or «none» for contracts whose post is not on it
+$titles = array_column((new HrJobTitle())->all(), null, 'id');
+$untitled = count(array_filter($rows, fn($r) => empty($r['job_title_id'])));
+$title = (string)($_GET['title'] ?? '');
+$title = $title === 'none' || isset($titles[(int)$title]) ? $title : '';
+$shown = array_values(array_filter($rows, function ($r) use ($filter, $q, $title, $titles) {
     if ($filter === 'attention' && !in_array($r['_state'], ['expiring', 'expired'], true)) return false;
     if ($filter !== '' && $filter !== 'attention' && $r['_state'] !== $filter) return false;
-    if ($q !== '' && mb_stripos($r['employee_name'] . ' ' . $r['contract_no'] . ' ' . $r['position'], $q) === false) return false;
+    if ($title !== '' && ($title === 'none' ? !empty($r['job_title_id']) : (int)$r['job_title_id'] !== (int)$title)) return false;
+    if ($q !== '' && mb_stripos($r['employee_name'] . ' ' . $r['contract_no'] . ' ' . $r['position'] . ' ' . ($titles[(int)$r['job_title_id']]['title'] ?? ''), $q) === false) return false;
     return true;
 }));
 // attention first, then by the end of the term
@@ -122,7 +129,8 @@ $without = array_values(array_filter((new HrAttendance())->employees(['status' =
 
 $self = APP_URL . '/hr/contracts.php' . ($_GET ? '?' . http_build_query($_GET) : '');
 $pageTitle = 'گرێبەستەکان';
-$pageActions = ($canManage ? '<a class="btn btn-secondary" href="' . APP_URL . '/hr/contract-template.php"><i class="fas fa-file-pen"></i> دەقی گرێبەست</a>' : '')
+$pageActions = ($canManage ? '<a class="btn btn-secondary" href="' . APP_URL . '/hr/job-titles.php"><i class="fas fa-briefcase"></i> ناونیشانەکانی کار</a>'
+    . '<a class="btn btn-secondary" href="' . APP_URL . '/hr/contract-template.php"><i class="fas fa-file-pen"></i> دەقی گرێبەست</a>' : '')
     . '<a class="btn btn-subtle" href="' . APP_URL . '/hr/contract-pdf.php?blank=1" target="_blank"><i class="fas fa-file-pdf"></i> گرێبەستی بەتاڵ</a>';
 $customCSS = $hrBaseCss . $gkCss . <<<CSS
 .gk-ov-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-bottom:14px}
@@ -133,6 +141,8 @@ $customCSS = $hrBaseCss . $gkCss . <<<CSS
 .gk-ov-card span{font-size:12.5px;color:#475569;font-weight:700}
 .gk-ov-bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:10px 12px;margin-bottom:12px}
 .gk-ov-bar input{flex:1 1 240px;height:38px;border:1.5px solid #e2e8f0;border-radius:10px;padding:0 12px;font:inherit}
+.gk-ov-bar select{height:38px;border:1.5px solid #e2e8f0;border-radius:10px;padding:0 10px;font:inherit;background:#fff;max-width:240px}
+.gk-ov-bar select.on{border-color:#1f3864;color:#1f3864;font-weight:700}
 .gk-ov-bar .seg{display:inline-flex;background:#eef2f7;border-radius:10px;padding:3px;gap:2px;flex-wrap:wrap}
 .gk-ov-bar .seg a{padding:6px 11px;border-radius:8px;font-size:12.5px;font-weight:700;color:#475569;text-decoration:none}
 .gk-ov-bar .seg a.on{background:#1f3864;color:#fff}
@@ -162,10 +172,17 @@ $card = function (string $key, string $label, int $n, string $col) use ($filter)
 
 <form class="gk-ov-bar" method="get">
     <input type="search" name="q" value="<?= hr_esc($q) ?>" placeholder="گەڕان بە ناوی کارمەند، ژمارەی گرێبەست یان پۆست…">
+    <select name="title" class="<?= $title !== '' ? 'on' : '' ?>" onchange="this.form.submit()" aria-label="فلتەر بە ناونیشانی کار">
+        <option value="">هەموو ناونیشانەکان</option>
+        <?php foreach ($titles as $t): if (!(int)$t['is_active'] && !(int)$t['used']) continue; ?>
+        <option value="<?= (int)$t['id'] ?>" <?= $title === (string)$t['id'] ? 'selected' : '' ?>><?= hr_esc($t['title']) ?> (<?= (int)$t['used'] ?>)</option>
+        <?php endforeach; ?>
+        <?php if ($untitled): ?><option value="none" <?= $title === 'none' ? 'selected' : '' ?>>بێ ناونیشانی لیست (<?= $untitled ?>)</option><?php endif; ?>
+    </select>
     <?php if ($filter !== ''): ?><input type="hidden" name="state" value="<?= hr_esc($filter) ?>"><?php endif; ?>
     <div class="seg">
         <?php foreach (['' => 'هەموو', 'attention' => 'پێویستی بە سەرنجە', 'active' => 'چالاک', 'expiring' => 'نزیکە لە کۆتایی', 'expired' => 'بەسەرچووە', 'draft' => 'ڕەشنووس', 'renewed' => 'نوێکراوەتەوە', 'terminated' => 'هەڵوەشێنراوە'] as $k => $l): ?>
-        <a class="<?= $filter === $k ? 'on' : '' ?>" href="?<?= hr_esc(http_build_query(array_filter(['state' => $k, 'q' => $q]))) ?>"><?= $l ?></a>
+        <a class="<?= $filter === $k ? 'on' : '' ?>" href="?<?= hr_esc(http_build_query(array_filter(['state' => $k, 'title' => $title, 'q' => $q]))) ?>"><?= $l ?></a>
         <?php endforeach; ?>
     </div>
 </form>
@@ -175,7 +192,7 @@ $card = function (string $key, string $label, int $n, string $col) use ($filter)
     <div class="hr-empty"><i class="fas fa-file-signature" style="font-size:26px;opacity:.5"></i><br><?= $rows ? 'هیچ گرێبەستێک بەم پاڵاوتنە نییە' : 'هێشتا هیچ گرێبەستێک نەنووسراوە — لە پڕۆفایلی کارمەندێک «گرێبەستی نوێ» دابگرە' ?></div>
     <?php else: ?>
     <table class="hr-table">
-        <thead><tr><th>ژمارە</th><th>کارمەند</th><th>پۆست</th><th>ماوە</th><th>دۆخ</th><th>واژوو</th><th></th></tr></thead>
+        <thead><tr><th>ژمارە</th><th>کارمەند</th><th>ناونیشانی کار</th><th>ماوە</th><th>دۆخ</th><th>واژوو</th><th></th></tr></thead>
         <tbody>
         <?php foreach ($shown as $r): ?>
             <tr>

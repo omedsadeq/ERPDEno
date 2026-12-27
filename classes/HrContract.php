@@ -12,11 +12,15 @@
  * number of months, or two dates; a renewal is a new contract that starts the
  * day after the old one ends (renewed_from_id), so the history reads in order.
  *
+ * The post is picked from the ready list (HrJobTitle): job_title_id says which,
+ * for the filter; position is the contract's own copy of the words, printed.
+ *
  * Stored status: draft | active | terminated | renewed. What a person reads
  * (state()) also knows the dates: upcoming, active, expiring, expired.
  */
 
 require_once __DIR__ . '/Database.php';
+require_once __DIR__ . '/HrJobTitle.php';
 
 class HrContract
 {
@@ -198,7 +202,7 @@ class HrContract
     public function all(): array
     {
         return $this->db->fetchAll(
-            "SELECT c.id, c.contract_no, c.employee_id, c.status, c.position, c.salary, c.duration_type, c.duration_months,
+            "SELECT c.id, c.contract_no, c.employee_id, c.status, c.position, c.job_title_id, c.salary, c.duration_type, c.duration_months,
                     c.start_date, c.end_date, c.renewal_notice_months, c.terminated_at, c.renewed_from_id,
                     (c.party1_signature IS NOT NULL) AS p1_signed, (c.party2_signature IS NOT NULL) AS p2_signed,
                     e.full_name AS employee_name, e.status AS employee_status, e.employee_type
@@ -392,6 +396,7 @@ class HrContract
             $row['status'] = 'active';
             $row['signed_at'] = $row['signed_at'] ?: date('Y-m-d');
         }
+        $row['job_title_id'] = $this->jobTitleFor($row['position'], $old ?: (!empty($in['renewed_from_id']) ? $this->get((int)$in['renewed_from_id']) : null));
         $this->signaturesCleared = false;
         if ($old) {
             unset($row['employee_id']);
@@ -414,6 +419,19 @@ class HrContract
             $row['renewed_from_id'] = (int)$in['renewed_from_id'];
         }
         return (int)$this->db->insert('hr_contracts', $row);
+    }
+
+    /**
+     * The list's title a contract's post belongs to. While the words stay as they
+     * were (saved again, or renewed) so does the title, though it may have been
+     * renamed since; other words are looked up, null when they are not on the list.
+     */
+    private function jobTitleFor(string $position, ?array $before): ?int
+    {
+        if ($before && !empty($before['job_title_id']) && $position !== '' && $position === trim((string)$before['position'])) {
+            return (int)$before['job_title_id'];
+        }
+        return (new HrJobTitle())->idOf($position);
     }
 
     /** The form's fields as a contract to show, not saved: the editor's live preview. */
