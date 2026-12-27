@@ -37,6 +37,23 @@ class OfficialLetter
         'modern'  => 'مۆدێرن',
     ];
 
+    /** The language a sheet is written in: its own words (ژمارە / Number, …),
+     *  the side they stand on, and which of the doctor's titles is printed. */
+    const LANGS = [
+        'ku' => 'کوردی',
+        'en' => 'English',
+        'ar' => 'العربية',
+    ];
+
+    /** The language's end of a column or setting name: signer_title, signer_title_en, signer_title_ar. */
+    const LANG_SUFFIX = ['ku' => '', 'en' => '_en', 'ar' => '_ar'];
+
+    /** Where a title not written in a language is taken from: the first of these that is. */
+    const LANG_ORDER = ['ku' => ['ku', 'ar', 'en'], 'en' => ['en', 'ku', 'ar'], 'ar' => ['ar', 'en', 'ku']];
+
+    /** Room for the title lines under a name — all a doctor's card has, twice over. */
+    const TITLE_MAX = 2000;
+
     /** Columns a letter (and, minus the first ones, a template) is made of. */
     const TEXT_FIELDS = [
         'recipient'      => 255,
@@ -46,7 +63,7 @@ class OfficialLetter
         'body'           => 60000,
         'closing'        => 255,
         'signer_name'    => 150,
-        'signer_title'   => 255,
+        'signer_title'   => self::TITLE_MAX,
         'cc_list'        => 5000,
         'attachments'    => 5000,
     ];
@@ -99,6 +116,15 @@ class OfficialLetter
             'letter_default_closing'      => 'لەگەڵ ڕێز و پێزانینماندا...',
             'letter_default_signer_name'  => '',
             'letter_default_signer_title' => '',
+            // the same four for a letter written in English, and in Arabic
+            'letter_default_greeting_en'     => 'Dear Sir / Madam,',
+            'letter_default_closing_en'      => 'Yours sincerely,',
+            'letter_default_signer_name_en'  => '',
+            'letter_default_signer_title_en' => '',
+            'letter_default_greeting_ar'     => 'تحية طيبة وبعد...',
+            'letter_default_closing_ar'      => 'وتفضلوا بقبول فائق الشكر والتقدير...',
+            'letter_default_signer_name_ar'  => '',
+            'letter_default_signer_title_ar' => '',
             'letter_signature_side'       => 'left',   // left | center | right
             'letter_accent_color'         => '#1f3b63',
             'letter_font_size'            => '16',
@@ -170,6 +196,37 @@ class OfficialLetter
     public static function design($value): ?string
     {
         return is_string($value) && isset(self::DESIGNS[$value]) ? $value : null;
+    }
+
+    /** A known language key, else $fallback. */
+    public static function lang($value, string $fallback = 'ku'): string
+    {
+        return is_string($value) && isset(self::LANGS[$value]) ? $value : $fallback;
+    }
+
+    /**
+     * What a new letter in $lang starts with: greeting, closing, signer_name
+     * or signer_title from the settings. The centre's signer written in one
+     * language only is used for the others too.
+     */
+    public static function defaultText(array $cfg, string $field, string $lang): string
+    {
+        if ($field === 'greeting' || $field === 'closing') {
+            return (string)($cfg['letter_default_' . $field . self::LANG_SUFFIX[$lang]] ?? '');
+        }
+        return self::firstWritten($cfg, 'letter_default_' . $field, self::LANG_ORDER[$lang]);
+    }
+
+    /** $row[$column + suffix] in the first of $langs it is written in, else ''. */
+    private static function firstWritten(array $row, string $column, array $langs): string
+    {
+        foreach ($langs as $lang) {
+            $value = (string)($row[$column . self::LANG_SUFFIX[$lang]] ?? '');
+            if ($value !== '') {
+                return $value;
+            }
+        }
+        return '';
     }
 
     /** Upsert letter_* keys. Unknown keys are ignored. */
@@ -286,10 +343,12 @@ class OfficialLetter
                 throw new InvalidArgumentException('ناوی قاڵب پێویستە');
             }
             $out['design'] = null;
+            $out['lang'] = self::lang($in['lang'] ?? null);
             $out['signer_doctor_id'] = self::signerDoctorId($in['signer_doctor_id'] ?? null);
             return $out;
         }
         $out['design'] = 'modern';
+        $out['lang'] = self::lang($in['lang'] ?? null);
         $out['signer_doctor_id'] = self::signerDoctorId($in['signer_doctor_id'] ?? null);
 
         $date = trim(self::normalizeDigits((string)($in['letter_date'] ?? '')));
@@ -594,7 +653,8 @@ class OfficialLetter
 
     public function saveTemplate(array $data, int $userId, int $id = 0): int
     {
-        $row = ['name' => $data['name'], 'design' => null, 'signer_doctor_id' => $data['signer_doctor_id'] ?? null];
+        $row = ['name' => $data['name'], 'design' => null, 'lang' => self::lang($data['lang'] ?? null),
+                'signer_doctor_id' => $data['signer_doctor_id'] ?? null];
         foreach (array_keys(self::TEXT_FIELDS) as $f) {
             $row[$f] = ($data[$f] ?? '') === '' ? null : $data[$f];
         }
@@ -614,8 +674,9 @@ class OfficialLetter
     }
 
     // ── Doctors' signature blocks ─────────────────────────────────────
-    // Each doctor signs with their own name, lines (specialty, degree, post)
-    // and signature image; a letter keeps whose block it carries.
+    // Each doctor signs with their own name, title lines (post, specialty,
+    // degree) — in Kurdish, English and Arabic — and signature image; a letter
+    // keeps whose block it carries.
 
     /** A doctor id a letter may be signed by, or null (the centre's own signer). */
     public static function signerDoctorId($value): ?int
@@ -635,7 +696,8 @@ class OfficialLetter
     /**
      * Every doctor who may sign: the active ones (not the X-ray department),
      * and any other doctor that already has a block. Each row: doctor_id,
-     * doctor_name, signer_name, signer_title, signature_file, has_signature.
+     * doctor_name, signer_name(_en|_ar), signer_title(_en|_ar),
+     * signature_file, has_signature. signerBlock() picks the language.
      */
     public function signers(): array
     {
@@ -644,7 +706,8 @@ class OfficialLetter
         }
         $rows = $this->db->fetchAll(
             "SELECT d.id AS doctor_id, d.name AS doctor_name, d.is_active,
-                    s.signer_name, s.signer_title, s.signature_file
+                    s.signer_name, s.signer_name_en, s.signer_name_ar,
+                    s.signer_title, s.signer_title_en, s.signer_title_ar, s.signature_file
              FROM doctors d
              LEFT JOIN users u ON u.id = d.user_id
              LEFT JOIN official_letter_signers s ON s.doctor_id = d.id
@@ -660,6 +723,70 @@ class OfficialLetter
         return $rows;
     }
 
+    /**
+     * A doctor's name and title lines for a letter in $lang ($s: a row of
+     * signers()). A title written in one language only serves the others too —
+     * better than an empty space under the name. A name not written is the
+     * Kurdish one, then the doctor's name in the system.
+     */
+    public static function signerBlock(array $s, string $lang): array
+    {
+        $name = self::firstWritten($s, 'signer_name', [$lang, 'ku']);
+        return [
+            'name'  => $name !== '' ? $name : (string)($s['doctor_name'] ?? ''),
+            'title' => self::firstWritten($s, 'signer_title', self::LANG_ORDER[$lang]),
+        ];
+    }
+
+    /**
+     * The letter as it is drawn: in $lang when one is asked for (the choice on
+     * the print page and in the PDF link; nothing is saved), else in its own.
+     *
+     * Only the sheet's own words and the signer change language — the text is
+     * the writer's and is never translated. The signer follows when their name
+     * or title is written in that language; otherwise what the letter carries
+     * stays. A doctor's letter saved with no title gets the doctor's title
+     * from the settings, so one written later also reaches it.
+     */
+    public function inLanguage(array $L, array $cfg, $lang = null): array
+    {
+        $own = self::lang($L['lang'] ?? null);
+        $L['lang'] = $lang = self::lang($lang, $own);
+        $suffix = self::LANG_SUFFIX[$lang];
+        $doctorId = (int)($L['signer_doctor_id'] ?? 0);
+
+        if ($doctorId > 0 && self::signersReady()) {
+            $s = $this->db->fetch(
+                "SELECT d.name AS doctor_name, s.signer_name, s.signer_name_en, s.signer_name_ar,
+                        s.signer_title, s.signer_title_en, s.signer_title_ar
+                 FROM doctors d LEFT JOIN official_letter_signers s ON s.doctor_id = d.id
+                 WHERE d.id = :d",
+                ['d' => $doctorId]
+            ) ?: [];
+            if ($lang !== $own) {
+                // the name in the system is in Arabic script: right for Kurdish and Arabic
+                $name = $lang === 'en' ? (string)($s['signer_name_en'] ?? '') : self::signerBlock($s, $lang)['name'];
+                $L['signer_name'] = $name !== '' ? $name : ($L['signer_name'] ?? '');
+                $title = (string)($s['signer_title' . $suffix] ?? '');
+                $L['signer_title'] = $title !== '' ? $title : ($L['signer_title'] ?? '');
+            }
+            if (trim((string)($L['signer_title'] ?? '')) === '') {
+                $L['signer_title'] = self::signerBlock($s, $lang)['title'];
+            }
+            return $L;
+        }
+        if ($lang !== $own) {
+            // The centre's own signer, when the letter carries it unchanged.
+            foreach (['signer_name', 'signer_title'] as $f) {
+                $other = (string)($cfg['letter_default_' . $f . $suffix] ?? '');
+                if ($other !== '' && trim((string)($L[$f] ?? '')) === trim(self::defaultText($cfg, $f, $own))) {
+                    $L[$f] = $other;
+                }
+            }
+        }
+        return $L;
+    }
+
     /** The doctor row of a logged-in user, or 0. */
     public function doctorIdOfUser(int $userId): int
     {
@@ -670,15 +797,21 @@ class OfficialLetter
     }
 
     /**
-     * Save one doctor's block. $upload is an uploaded signature image (or
+     * Save one doctor's block: signer_name and signer_title in $block, each
+     * also with _en and _ar. $upload is an uploaded signature image (or
      * null); $removeSignature drops the stored one. The old image file is
      * deleted only once the new name is saved.
      */
-    public function saveSigner(int $doctorId, string $name, string $title, ?array $upload, bool $removeSignature, int $userId): void
+    public function saveSigner(int $doctorId, array $block, ?array $upload, bool $removeSignature, int $userId): void
     {
         $old = $this->db->fetch("SELECT * FROM official_letter_signers WHERE doctor_id = :d", ['d' => $doctorId]) ?: null;
-        $name = mb_substr(trim(preg_replace('/\s*\n\s*/', ' ', str_replace(["\r\n", "\r"], "\n", $name))), 0, 150);
-        $title = mb_substr(trim(str_replace(["\r\n", "\r"], "\n", $title)), 0, 255);
+        $row = [];
+        foreach (self::LANG_SUFFIX as $suffix) {
+            $name = trim(preg_replace('/\s*[\r\n]+\s*/', ' ', (string)($block['signer_name' . $suffix] ?? '')));   // one line
+            $title = trim(str_replace(["\r\n", "\r"], "\n", (string)($block['signer_title' . $suffix] ?? '')));
+            $row['signer_name' . $suffix] = $name === '' ? null : mb_substr($name, 0, 150);
+            $row['signer_title' . $suffix] = $title === '' ? null : mb_substr($title, 0, self::TITLE_MAX);
+        }
         $file = $old['signature_file'] ?? null;
         $newFile = null;
         if ($upload && ($upload['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
@@ -686,18 +819,14 @@ class OfficialLetter
         } elseif ($removeSignature) {
             $file = null;
         }
-        $row = [
-            'signer_name'    => $name === '' ? null : $name,
-            'signer_title'   => $title === '' ? null : $title,
-            'signature_file' => $file,
-            'updated_by'     => $userId ?: null,
-        ];
-        $same = $old && $old['signer_name'] === $row['signer_name'] && $old['signer_title'] === $row['signer_title']
-            && $old['signature_file'] === $row['signature_file'];
-        $empty = !$old && $row['signer_name'] === null && $row['signer_title'] === null && $file === null;
-        if ($same || $empty) {
-            return;
+        $row['signature_file'] = $file;
+        $changed = array_filter($row, function ($v, $f) use ($old) {
+            return (string)$v !== (string)($old[$f] ?? '');
+        }, ARRAY_FILTER_USE_BOTH);
+        if (!$changed) {
+            return;   // as it was, or nothing written yet
         }
+        $row['updated_by'] = $userId ?: null;
         try {
             if ($old) {
                 $this->db->update('official_letter_signers', $row, 'doctor_id = :d', ['d' => $doctorId]);

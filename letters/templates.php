@@ -51,7 +51,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 $templates = $letters->templates();
 $cfg = $letters->settings();
 $editing = $editId > 0 ? $letters->findTemplate($editId) : null;
-$form = ['name' => '', 'signer_doctor_id' => ''];
+$form = ['name' => '', 'signer_doctor_id' => '', 'lang' => 'ku'];
 $signers = $letters->signers();
 foreach (array_keys(OfficialLetter::TEXT_FIELDS) as $f) {
     $form[$f] = '';
@@ -66,6 +66,7 @@ if ($error !== '') {
         $form[$f] = (string)($_POST[$f] ?? '');
     }
 }
+$form['lang'] = OfficialLetter::lang($form['lang']);
 $h = function ($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); };
 
 $pageTitle = 'قاڵبەکانی نوسراو';
@@ -95,6 +96,7 @@ require_once __DIR__ . '/../includes/header.php';
                 <div class="ltt-item <?= $editing && (int)$editing['id'] === (int)$t['id'] ? 'is-editing' : '' ?>">
                     <div class="ltt-main">
                         <b><?= $h($t['name']) ?></b>
+                        <?php if (OfficialLetter::lang($t['lang']) !== 'ku'): ?><span class="badge badge-blue"><?= OfficialLetter::LANGS[$t['lang']] ?></span><?php endif; ?>
                         <div class="ltt-sub">
                             <?php if ($t['recipient']): ?><span><i class="fas fa-building"></i> <?= $h($t['recipient']) ?></span><?php endif; ?>
                             <?php if ($t['subject']): ?><span><i class="fas fa-tag"></i> <?= $h($t['subject']) ?></span><?php endif; ?>
@@ -134,6 +136,14 @@ require_once __DIR__ . '/../includes/header.php';
                     <input type="text" name="name" class="form-control" required maxlength="150" value="<?= $h($form['name']) ?>"
                            placeholder="نموونە: پشتگیری کارکردن">
                 </div>
+                <div class="form-group">
+                    <label for="lttLang">زمانی نوسراو</label>
+                    <select id="lttLang" name="lang" class="form-control">
+                        <?php foreach (OfficialLetter::LANGS as $code => $label): ?>
+                        <option value="<?= $code ?>" <?= $form['lang'] === $code ? 'selected' : '' ?>><?= $label ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
                 <?php if ($signers): ?>
                 <div class="form-group">
                     <label>واژۆکەر</label>
@@ -165,8 +175,8 @@ require_once __DIR__ . '/../includes/header.php';
                                placeholder="<?= $h($cfg['letter_default_signer_name'] ?: 'بنەڕەتی سەردێڕ') ?>">
                     </div>
                     <div class="form-group">
-                        <label>ناونیشانی وەزیفی</label>
-                        <textarea name="signer_title" class="form-control" rows="2" maxlength="255"
+                        <label>ناونیشان <small>(لە ژێر ناو)</small></label>
+                        <textarea name="signer_title" class="form-control" rows="3" maxlength="<?= OfficialLetter::TITLE_MAX ?>"
                                   placeholder="<?= $h($cfg['letter_default_signer_title'] ?: 'بنەڕەتی سەردێڕ') ?>"><?= $h($form['signer_title']) ?></textarea>
                     </div>
                 </div>
