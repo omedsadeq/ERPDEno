@@ -9946,7 +9946,7 @@ function openDeleteInvoiceDialog(invoiceId, invoiceNumber) {
             </div>
             <div class="tooth-detail-title">
                 <h3 id="toothDetailNumber">ددان #18</h3>
-                <p id="toothDetailName">عەقڵی سەرەوەی چەپ</p>
+                <p id="toothDetailName">عەقڵی سەرەوەی ڕاست</p>
             </div>
         </div>
         <button class="close-detail-btn" onclick="closeToothDetail()">
