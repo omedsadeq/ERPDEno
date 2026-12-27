@@ -1,7 +1,8 @@
 <?php
 /**
  * One letter as a real PDF file (mPDF), for e-mailing or keeping. Opens in
- * the browser; ?dl=1 downloads it instead.
+ * the browser; ?dl=1 downloads it instead. ?lang=ku|en|ar prints it in another
+ * language than it was saved in (letters/print.php's choice).
  */
 
 require_once __DIR__ . '/_bootstrap.php';
@@ -15,6 +16,7 @@ if (!$L) {
 }
 letters_require_own($L);
 $cfg = $letters->settings();
+$L = $letters->inLanguage($L, $cfg, $_GET['lang'] ?? null);
 
 require_once APP_ROOT . '/vendor/autoload.php';
 $mpdf = lt_pdf($L, $cfg, $letters->letterImages($L, $cfg, true), [

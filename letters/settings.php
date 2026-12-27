@@ -5,9 +5,10 @@
  *
  * The header (Kurdish right, English left, the logo between), the colour, the
  * faded logo, the wave footer with address, QR and phones; the centre's
- * signer, signature and seal; and «واژۆی دکتۆرەکان»: every doctor's own
- * block — the name, the lines under it (specialty, degree, post) and their
- * own signature image — for the letters written in that doctor's name.
+ * signer, signature and seal; and «ناونیشان و واژۆی دکتۆرەکان»: every doctor's
+ * own block — the name, the title lines under it (post, specialty, degree) in
+ * Kurdish, English and Arabic, and their own signature image — for the letters
+ * written in that doctor's name. The letter's language picks which is printed.
  *
  * Settings live in `settings` (letter_* keys), the doctors' blocks in
  * official_letter_signers; images go to uploads/letters/ and are served only
@@ -23,10 +24,14 @@ $signers = $letters->signers();
 $error = '';
 
 $textKeys = [
-    'letter_number_format', 'letter_default_greeting', 'letter_default_closing',
-    'letter_default_signer_name', 'letter_default_signer_title',
+    'letter_number_format',
     'letter_modern_header_right', 'letter_modern_header_left', 'letter_modern_contacts', 'letter_modern_address',
 ];
+foreach (OfficialLetter::LANG_SUFFIX as $suffix) {
+    foreach (['greeting', 'closing', 'signer_name', 'signer_title'] as $field) {
+        $textKeys[] = 'letter_default_' . $field . $suffix;
+    }
+}
 $choiceKeys = ['letter_font_size', 'letter_modern_color'];
 $flagKeys = ['letter_number_yearly', 'letter_modern_watermark'];
 // The images this page offers (the classic header/footer images are no longer used).
@@ -84,7 +89,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!isset($docs[$id]) || !is_array($docs[$id])) {
                 continue;
             }
-            $letters->saveSigner($id, (string)($docs[$id]['name'] ?? ''), (string)($docs[$id]['title'] ?? ''),
+            $letters->saveSigner($id, array_filter($docs[$id], 'is_string'),
                 $_FILES['docsig_' . $id] ?? null, !empty($removeSig[$id]), $letterUserId);
         }
         header('Location: ' . APP_URL . '/letters/settings.php?saved=1');
@@ -107,6 +112,16 @@ foreach (array_keys(OfficialLetter::ASSETS) as $kind) {
 $h = function ($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); };
 $checked = function ($key) use ($cfg) { return $cfg[$key] === '1' ? 'checked' : ''; };
 $selected = function ($key, $value) use ($cfg) { return $cfg[$key] === $value ? 'selected' : ''; };
+
+// The three languages a name, a title, a greeting are written in, with examples.
+$langRows = [
+    'ku' => ['label' => 'کوردی', 'dir' => 'rtl', 'name' => 'د. ناوی سیانی', 'owner' => 'خاوەن و نوێنەری ڕێپێدراو',
+             'title' => "* پسپۆڕی چاندنی ددان\n* ماستەر لە نەشتەرگەری دەم"],
+    'en' => ['label' => 'ئینگلیزی', 'dir' => 'ltr', 'name' => 'Dr. Full Name', 'owner' => 'Owner and Authorized Representative',
+             'title' => "* Dental Implant Specialist\n* BDS, MSc"],
+    'ar' => ['label' => 'عەرەبی', 'dir' => 'rtl', 'name' => 'د. الاسم الثلاثي', 'owner' => 'المالك والممثل المخوّل',
+             'title' => "* اختصاص زراعة الأسنان\n* ماجستير في جراحة الفم"],
+];
 
 /** One image slot: current thumbnail, file picker, remove box. */
 $imageSlot = function (string $field, ?string $url, bool $hasFile, string $removeName, string $label, string $hint) use ($h) {
@@ -199,57 +214,55 @@ require_once __DIR__ . '/../includes/header.php';
             <div class="panel-header"><h3 class="panel-title" style="margin:0;"><i class="fas fa-signature"></i> واژۆ و مۆری سەنتەر</h3></div>
             <div class="panel-body">
                 <div class="lts-note"><i class="fas fa-lock"></i> ئەم وێنانە تەنها لە ناو سیستەمەکەدا پیشان دەدرێن و لینکی گشتییان نییە. لە هەر نوسراوێکدا بە جیا هەڵدەبژێردرێن.</div>
-                <div class="form-row" style="margin-top:12px;">
-                    <div class="form-group">
-                        <label>ناوی واژۆکەری بنەڕەت</label>
-                        <input type="text" name="cfg[letter_default_signer_name]" class="form-control" maxlength="150" value="<?= $h($cfg['letter_default_signer_name']) ?>"
-                               placeholder="نموونە: Signer Name">
-                    </div>
-                    <div class="form-group">
-                        <label>دێڕەکانی ژێر ناو</label>
-                        <textarea name="cfg[letter_default_signer_title]" class="form-control" rows="3" maxlength="255"
-                                  placeholder="Owner and Authorized Representative&#10;Lezan Dental Clinics"><?= $h($cfg['letter_default_signer_title']) ?></textarea>
-                    </div>
-                </div>
-                <div class="form-hint" style="margin-top:-6px;">بۆ ئەو نوسراوانەی بە ناوی سەنتەرەوە دەنووسرێن. نوسراوی دکتۆرێک واژۆی خۆی دەبات (خوارەوە).</div>
+                <?php foreach ($langRows as $code => $r): $x = OfficialLetter::LANG_SUFFIX[$code]; ?>
+                <fieldset class="lts-lang" data-lang="<?= $code ?>">
+                    <legend>واژۆکەری بنەڕەت — <?= $r['label'] ?></legend>
+                    <input type="text" name="cfg[letter_default_signer_name<?= $x ?>]" class="form-control" maxlength="150" dir="<?= $r['dir'] ?>" aria-label="ناو — <?= $r['label'] ?>"
+                           value="<?= $h($cfg['letter_default_signer_name' . $x]) ?>" placeholder="<?= $h($r['name']) ?>">
+                    <textarea name="cfg[letter_default_signer_title<?= $x ?>]" class="form-control" rows="2" maxlength="<?= OfficialLetter::TITLE_MAX ?>" dir="<?= $r['dir'] ?>" aria-label="ناونیشان — <?= $r['label'] ?>"
+                              placeholder="<?= $h($r['owner']) ?>"><?= $h($cfg['letter_default_signer_title' . $x]) ?></textarea>
+                </fieldset>
+                <?php endforeach; ?>
+                <div class="form-hint" style="margin-top:8px;">بۆ ئەو نوسراوانەی بە ناوی سەنتەرەوە دەنووسرێن. نوسراوی دکتۆرێک واژۆی خۆی دەبات (خوارەوە).</div>
                 <?php $slot('signature', 'واژۆی سەنتەر', 'PNG بە باکگراوندی ڕوون باشترە.'); ?>
                 <?php $slot('seal', 'مۆر', 'PNG بە باکگراوندی ڕوون باشترە؛ کەمێک دەکەوێتە سەر واژۆکە. هەموو نوسراوەکان هەمان مۆر دەبەن.'); ?>
             </div>
         </div>
 
         <div class="panel" id="ltsDoctors">
-            <div class="panel-header"><h3 class="panel-title" style="margin:0;"><i class="fas fa-user-doctor"></i> واژۆی دکتۆرەکان</h3></div>
+            <div class="panel-header"><h3 class="panel-title" style="margin:0;"><i class="fas fa-user-doctor"></i> ناونیشان و واژۆی دکتۆرەکان</h3></div>
             <div class="panel-body">
-                <div class="lts-note"><i class="fas fa-circle-info"></i> هەر دکتۆرێک بەشی واژۆی خۆی: ناو، و ئەو دێڕانەی لە ژێریدا دەنووسرێن (پسپۆڕی، بڕوانامە، پۆست)، و وێنەی واژۆکەی. لە نووسینی نوسراودا «بە ناوی کێ» هەڵدەبژێردرێت و ئەمانە خۆیان دادەنرێن. دکتۆرێک کە بچێتە ژوورەوە، نوسراوی نوێی بە ناوی خۆیەوە دەبێت.</div>
+                <div class="lts-note"><i class="fas fa-circle-info"></i> هەر دکتۆرێک بەشی واژۆی خۆی: ناو، و ناونیشانەکەی لە ژێریدا (پلە، پسپۆڕی، پۆست) بە کوردی و ئینگلیزی و عەرەبی، و وێنەی واژۆکەی. لە نووسینی نوسراودا «بە ناوی کێ» هەڵدەبژێردرێت و ئەمانە خۆیان دادەنرێن: هەر نوسراوێک ناونیشانی زمانی خۆی دەبات. ئەگەر بە زمانێک نەنووسرابێت، ئەوەی هەیە بەکاردێت. دکتۆرێک کە بچێتە ژوورەوە، نوسراوی نوێی بە ناوی خۆیەوە دەبێت.</div>
                 <?php if (!$signers): ?>
                 <p class="form-hint" style="margin-top:10px;">هیچ دکتۆرێکی چالاک نییە.</p>
                 <?php endif; ?>
                 <?php foreach ($signers as $s):
                     $id = $s['doctor_id'];
-                    $written = $s['signer_name'] || $s['signer_title'];
                     $sigUrl = $s['has_signature'] ? APP_URL . '/letters/asset.php?k=signature&d=' . $id . '&v=' . (int)@filemtime(OfficialLetter::signerSignaturePath($s['signature_file'])) : null;
                 ?>
                 <details class="lts-doc" data-doctor="<?= $id ?>">
                     <summary>
                         <span class="lts-doc-name"><?= $h($s['doctor_name']) ?><?= (int)$s['is_active'] === 1 ? '' : ' <small>(ناچالاک)</small>' ?></span>
                         <span class="lts-doc-chips">
-                            <span class="lts-chip <?= $written ? 'is-ok' : '' ?>"><?= $written ? 'نووسراوە' : 'هێشتا نەنووسراوە' ?></span>
+                            <?php foreach ($langRows as $code => $r):
+                                $written = (string)$s['signer_title' . OfficialLetter::LANG_SUFFIX[$code]] !== ''; ?>
+                            <span class="lts-chip <?= $written ? 'is-ok' : '' ?>" title="<?= $written ? 'ناونیشانەکە نووسراوە' : 'ناونیشانەکە هێشتا نەنووسراوە' ?>"><i class="fas <?= $written ? 'fa-check' : 'fa-minus' ?>"></i> <?= $r['label'] ?></span>
+                            <?php endforeach; ?>
                             <?php if ($s['has_signature']): ?><span class="lts-chip is-ok"><i class="fas fa-signature"></i> واژۆ</span><?php endif; ?>
                         </span>
                     </summary>
                     <div class="lts-doc-body">
-                        <input type="hidden" name="doc[<?= $id ?>][doctor]" value="<?= $h($s['doctor_name']) ?>">
-                        <div class="form-group">
-                            <label>ناو لە نوسراودا</label>
-                            <input type="text" name="doc[<?= $id ?>][name]" class="form-control" maxlength="150" value="<?= $h($s['signer_name']) ?>"
-                                   placeholder="<?= $h($s['doctor_name']) ?>">
-                            <div class="form-hint">بەتاڵ = ناوی دکتۆرەکە وەک لە سیستەمدایە. بۆ نوسراوی ئینگلیزی/عەرەبی ناوەکە بەو زمانە بنووسە.</div>
-                        </div>
-                        <div class="form-group">
-                            <label>دێڕەکانی ژێر ناو <small>(هەر دێڕێک لە دێڕێکدا)</small></label>
-                            <textarea name="doc[<?= $id ?>][title]" class="form-control" rows="3" maxlength="255"
-                                      placeholder="Specialist Orthodontist&#10;BDS, MSc in Orthodontics&#10;Lezan Dental Clinics"><?= $h($s['signer_title']) ?></textarea>
-                        </div>
+                        <input type="hidden" name="doc[<?= $id ?>][doctor_name]" value="<?= $h($s['doctor_name']) ?>">
+                        <?php foreach ($langRows as $code => $r): $x = OfficialLetter::LANG_SUFFIX[$code]; ?>
+                        <fieldset class="lts-lang" data-lang="<?= $code ?>">
+                            <legend><?= $r['label'] ?></legend>
+                            <input type="text" name="doc[<?= $id ?>][signer_name<?= $x ?>]" class="form-control" maxlength="150" dir="<?= $r['dir'] ?>" aria-label="ناو — <?= $r['label'] ?>"
+                                   value="<?= $h($s['signer_name' . $x]) ?>" placeholder="<?= $h($code === 'ku' ? $s['doctor_name'] : $r['name']) ?>">
+                            <textarea name="doc[<?= $id ?>][signer_title<?= $x ?>]" class="form-control" rows="6" maxlength="<?= OfficialLetter::TITLE_MAX ?>" dir="<?= $r['dir'] ?>" aria-label="ناونیشان — <?= $r['label'] ?>"
+                                      placeholder="<?= $h($r['title']) ?>"><?= $h($s['signer_title' . $x]) ?></textarea>
+                        </fieldset>
+                        <?php endforeach; ?>
+                        <div class="form-hint">ناوی کوردی بەتاڵ بێت = ناوی دکتۆرەکە وەک لە سیستەمدایە. ناونیشان: هەر دێڕێک لە دێڕێکدا، لە ناوەڕاستی ژێر ناوەکە. دێڕێک کە بە * دەست پێبکات، وەک کارتی دکتۆر نیشانەی شینی لە پێش دادەنرێت.</div>
                         <?php $imageSlot('docsig_' . $id, $sigUrl, $s['has_signature'], 'docsig_remove[' . $id . ']', 'واژۆی ' . $s['doctor_name'], 'PNG بە باکگراوندی ڕوون باشترە. تەنها لەسەر نوسراوەکانی ئەم دکتۆرە دادەنرێت.'); ?>
                     </div>
                 </details>
@@ -275,16 +288,18 @@ require_once __DIR__ . '/../includes/header.php';
         <div class="panel">
             <div class="panel-header"><h3 class="panel-title" style="margin:0;"><i class="fas fa-pen-nib"></i> بنەڕەتەکانی نوسراوی نوێ</h3></div>
             <div class="panel-body">
-                <div class="form-row">
+                <?php foreach ($langRows as $code => $r): $x = OfficialLetter::LANG_SUFFIX[$code]; ?>
+                <div class="form-row" data-lang="<?= $code ?>">
                     <div class="form-group">
-                        <label>دەستپێکی فەرمی</label>
-                        <input type="text" name="cfg[letter_default_greeting]" class="form-control" maxlength="255" value="<?= $h($cfg['letter_default_greeting']) ?>">
+                        <label>دەستپێکی فەرمی — <?= $r['label'] ?></label>
+                        <input type="text" name="cfg[letter_default_greeting<?= $x ?>]" class="form-control" maxlength="255" dir="<?= $r['dir'] ?>" value="<?= $h($cfg['letter_default_greeting' . $x]) ?>">
                     </div>
                     <div class="form-group">
-                        <label>کۆتایی</label>
-                        <input type="text" name="cfg[letter_default_closing]" class="form-control" maxlength="255" value="<?= $h($cfg['letter_default_closing']) ?>">
+                        <label>کۆتایی — <?= $r['label'] ?></label>
+                        <input type="text" name="cfg[letter_default_closing<?= $x ?>]" class="form-control" maxlength="255" dir="<?= $r['dir'] ?>" value="<?= $h($cfg['letter_default_closing' . $x]) ?>">
                     </div>
                 </div>
+                <?php endforeach; ?>
                 <div class="form-group">
                     <label>قەبارەی نووسین</label>
                     <select name="cfg[letter_font_size]" class="form-control">
@@ -306,6 +321,7 @@ require_once __DIR__ . '/../includes/header.php';
     $previewFormId = 'ltsForm';
     $previewExtra = ['sample' => '1'];
     $previewTitle = 'نموونەی نوسراو بەم سەردێڕە';
+    $previewLangs = true;
     require __DIR__ . '/_preview_pane.php';
     ?>
 </div>
@@ -323,6 +339,10 @@ require_once __DIR__ . '/../includes/header.php';
 .lts-img-thumb span { color: #cbd5e1; font-size: 24px; }
 .lts-img-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .lts-img-body b { font-size: 13.5px; }
+.lts-lang { min-width: 0; margin: 12px 0 0; padding: 6px 12px 12px; border: 1px solid #e2e8f0; border-radius: 10px; }
+.lts-lang legend { padding: 0 6px; font-size: 13px; font-weight: 700; color: #2f5f7f; }
+.lts-lang input { margin-bottom: 8px; }
+.lts-lang textarea { line-height: 1.7; }
 .lts-remove { font-size: 12.5px; color: #b91c1c; display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
 .lts-note { font-size: 12.5px; color: #475569; background: #f1f5f9; border-radius: 8px; padding: 8px 10px; line-height: 1.7; }
 .lts-color { height: 40px; padding: 4px; max-width: 120px; }
@@ -376,6 +396,10 @@ require_once __DIR__ . '/../includes/header.php';
             }
         });
         card.addEventListener('focusin', function () { showDoctor(card.dataset.doctor); });
+    });
+    // Writing in a language's field shows the sample in that language.
+    form.querySelectorAll('[data-lang]').forEach(function (part) {
+        part.addEventListener('focusin', function () { if (window.ltpSetLang) window.ltpSetLang(part.dataset.lang); });
     });
     // Opened from a letter's «نووسینی واژۆی دکتۆرەکان» link.
     if (location.hash === '#ltsDoctors') {

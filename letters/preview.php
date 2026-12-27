@@ -7,7 +7,8 @@
  *   POST sample=1 + cfg[...]    → a sample letter with the unsaved letterhead
  *                                 (cfg is honoured only for letters.settings)
  *        + sample_doctor=ID     → signed with that doctor's block as typed in
- *                                 doc[ID][name|title] and their saved signature
+ *                                 doc[ID][signer_…] and their saved signature
+ *   lang=ku|en|ar               → the language of either
  */
 
 require_once __DIR__ . '/_bootstrap.php';
@@ -35,30 +36,52 @@ $field = function (string $key, string $placeholder = '') {
     return $v !== '' ? $v : $placeholder;
 };
 
+$lang = OfficialLetter::lang($_POST['lang'] ?? null);
 if (!empty($_POST['sample'])) {
     // The kind of letter the sheet was designed for.
+    $sampleText = [
+        'en' => [
+        'recipient' => 'To: [Name of the bank], Erbil branch',
+        'subject'   => 'Support letter',
+        'body'      => 'This is to certify that Dr. [full name] works at our clinic as a specialist in oral diagnosis, with a monthly salary of [amount] Iraqi dinars. This letter was issued at the doctor\'s own request.',
+        ],
+        'ar' => [
+        'recipient' => 'إلى بنك [اسم البنك] فرع اربيل',
+        'subject'   => 'كتاب تأييد',
+        'body'      => 'نؤيد لكم بأن الدكتور [الاسم الكامل] يعمل في عيادتنا كطبيب اختصاصي تشخيص امراض الفم و الأسنان بمرتب شهري قدره [المبلغ] دينار عراقي، و لاجله زودناه بهذا التأييد.',
+        ],
+        'ku' => [
+        'recipient' => 'بۆ بەڕێوەبەرایەتی بانکی [ناوی بانک]، لقی هەولێر',
+        'subject'   => 'پشتگیری کارکردن',
+        'body'      => 'پشتگیری دەکەین کە دکتۆر [ناوی تەواو] لە کلینیکەکەمان وەک پزیشکی پسپۆڕی نەخۆشییەکانی دەم و ددان کار دەکات، بە مووچەی مانگانەی [بڕ] دیناری عێراقی. ئەم نوسراوە لەسەر داوای خۆی پێدرا.',
+        ],
+    ][$lang];
+    $sampleSigner = [
+        'ku' => ['ناوی واژۆکەر', 'خاوەن و نوێنەری ڕێپێدراو'],
+        'en' => ['Signer Name', "Owner and Authorized Representative\n" . Branding::nameEn()],
+        'ar' => ['اسم الموقّع', 'المالك والممثل المخوّل'],
+    ][$lang];
     $date = date('Y-m-d');
     $L = [
         'design'         => 'modern',
         'letter_number'  => OfficialLetter::formatNumber($cfg['letter_number_format'], 12, $date),
         'letter_date'    => $date,
-        'recipient'      => 'إلى بنك [اسم البنك] فرع اربيل',
-        'subject'        => 'Support letter',
-        'body'           => 'نؤيد لكم بأن الدكتور [الاسم الكامل] يعمل في عيادتنا كطبيب اختصاصي تشخيص امراض الفم و الأسنان بمرتب شهري قدره [المبلغ] دينار عراقي، و لاجله زودناه بهذا التأييد.',
-        'closing'        => 'و لكم الشكر',
-        'signer_name'    => $cfg['letter_default_signer_name'] !== '' ? $cfg['letter_default_signer_name'] : 'Signer Name',
-        'signer_title'   => $cfg['letter_default_signer_title'] !== '' ? $cfg['letter_default_signer_title'] : "Owner and Authorized Representative\n" . Branding::nameEn(),
+        'greeting'       => OfficialLetter::defaultText($cfg, 'greeting', $lang),
+        'closing'        => OfficialLetter::defaultText($cfg, 'closing', $lang),
+        'signer_name'    => OfficialLetter::defaultText($cfg, 'signer_name', $lang) ?: $sampleSigner[0],
+        'signer_title'   => OfficialLetter::defaultText($cfg, 'signer_title', $lang) ?: $sampleSigner[1],
         'show_signature' => 1,
         'show_seal'      => 1,
-    ];
+    ] + $sampleText;
     // The doctor whose block is being written in the settings.
     $sampleDoctor = (int)($_POST['sample_doctor'] ?? 0);
     if ($sampleDoctor > 0 && $perm->can('letters.settings')) {
         $typed = is_array($_POST['doc'][$sampleDoctor] ?? null) ? $_POST['doc'][$sampleDoctor] : [];
-        $name = trim((string)($typed['name'] ?? ''));
+        $typed = array_map('trim', array_filter($typed, 'is_string'));
+        $block = OfficialLetter::signerBlock($typed + ['doctor_name' => 'Doctor Name'], $lang);
         $L['signer_doctor_id'] = $sampleDoctor;
-        $L['signer_name'] = $name !== '' ? $name : (string)($typed['doctor'] ?? 'Doctor Name');
-        $L['signer_title'] = trim(str_replace(["\r\n", "\r"], "\n", (string)($typed['title'] ?? '')));
+        $L['signer_name'] = $block['name'];
+        $L['signer_title'] = $block['title'];
     }
 } else {
     $date = OfficialLetter::normalizeDigits($field('letter_date', date('Y-m-d')));
@@ -82,9 +105,12 @@ if (!empty($_POST['sample'])) {
         'attachments'    => $field('attachments'),
         'show_signature' => !empty($_POST['show_signature']),
         'show_seal'      => !empty($_POST['show_seal']),
+        'lang'           => $lang,
     ];
+    $L = $letters->inLanguage($L, $cfg);   // the doctor's title when the field is empty
 }
 $L['status'] = 'active';
+$L['lang'] = $lang;
 
 header('Content-Type: text/html; charset=utf-8');
 echo lt_document($L, $cfg, $letters->letterImages($L, $cfg, false), [

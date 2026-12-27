@@ -13,6 +13,11 @@
  *   edit.php?copy=ID       new letter prefilled from an earlier one
  *   edit.php?id=ID         edit a saved letter (keeps its number)
  *
+ * «زمانی نوسراو» is the sheet's language: ژمارە / بەروار / بابەت or العدد /
+ * التاريخ / الموضوع on the right, or Number / Date / Subject on the left, and which of the doctor's titles
+ * goes under the name. Changing it swaps the greeting, the closing and the
+ * signer only where they are still as they were filled in.
+ *
  * A new letter's number is suggested, not reserved: left as suggested it is
  * allocated at save time (OfficialLetter::create), so two people writing at
  * once never get the same number. Typed over, it is used as typed.
@@ -57,20 +62,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 // ── What the form starts with ──
+$tplId = $existing ? 0 : (int)($_GET['template'] ?? 0);
+$copyId = $existing ? 0 : (int)($_GET['copy'] ?? 0);
+$tpl = $tplId > 0 ? $letters->findTemplate($tplId) : null;
+$copy = !$tpl && $copyId > 0 ? $letters->find($copyId) : null;
+$startLang = OfficialLetter::lang(($existing ?? $tpl ?? $copy)['lang'] ?? null);
+$default = function (string $field) use ($cfg, $startLang) { return OfficialLetter::defaultText($cfg, $field, $startLang); };
 $blank = [
     'letter_number' => '', 'letter_date' => date('Y-m-d'), 'recipient' => '', 'subject' => '',
-    'reference_text' => '', 'greeting' => $cfg['letter_default_greeting'], 'body' => '',
-    'closing' => $cfg['letter_default_closing'], 'signer_name' => $cfg['letter_default_signer_name'],
-    'signer_title' => $cfg['letter_default_signer_title'], 'cc_list' => '', 'attachments' => '',
+    'reference_text' => '', 'greeting' => $default('greeting'), 'body' => '',
+    'closing' => $default('closing'), 'signer_name' => $default('signer_name'),
+    'signer_title' => $default('signer_title'), 'cc_list' => '', 'attachments' => '',
     'show_signature' => 0, 'show_seal' => 0, 'template_id' => null,
-    'design' => 'modern', 'signer_doctor_id' => '',
+    'design' => 'modern', 'lang' => $startLang, 'signer_doctor_id' => '',
 ];
-// A doctor writing a letter signs with their own block.
+// The template's doctor signs; else a doctor writing a letter, with their own block.
+$startDoctorId = (int)($tpl['signer_doctor_id'] ?? 0) ?: $myDoctorId;
 foreach ($signers as $s) {
-    if ($s['doctor_id'] === $myDoctorId) {
+    if ($s['doctor_id'] === $startDoctorId) {
+        $block = OfficialLetter::signerBlock($s, $startLang);
         $blank['signer_doctor_id'] = (string)$s['doctor_id'];
-        $blank['signer_name'] = $s['signer_name'] ?: $s['doctor_name'];
-        $blank['signer_title'] = (string)$s['signer_title'];
+        $blank['signer_name'] = $block['name'];
+        $blank['signer_title'] = $block['title'];
     }
 }
 $source = '';
@@ -78,20 +91,15 @@ if ($existing) {
     $form = array_intersect_key($existing, $blank) + $blank;
 } else {
     $form = $blank;
-    $tplId = (int)($_GET['template'] ?? 0);
-    $copyId = (int)($_GET['copy'] ?? 0);
-    if ($tplId > 0 && ($tpl = $letters->findTemplate($tplId))) {
+    if ($tpl) {
         foreach (array_keys(OfficialLetter::TEXT_FIELDS) as $f) {
             if ((string)($tpl[$f] ?? '') !== '') {
                 $form[$f] = $tpl[$f];
             }
         }
         $form['template_id'] = $tplId;
-        if (!empty($tpl['signer_doctor_id'])) {
-            $form['signer_doctor_id'] = (string)$tpl['signer_doctor_id'];
-        }
         $source = 'لە قاڵبی «' . $tpl['name'] . '»';
-    } elseif ($copyId > 0 && ($copy = $letters->find($copyId))) {
+    } elseif ($copy) {
         letters_require_own($copy);
         foreach (array_keys(OfficialLetter::TEXT_FIELDS) as $f) {
             $form[$f] = (string)($copy[$f] ?? '');
@@ -116,7 +124,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 foreach (array_keys(OfficialLetter::TEXT_FIELDS) as $f) {
     $form[$f] = (string)($form[$f] ?? '');
 }
+$form['lang'] = OfficialLetter::lang($form['lang'] ?? null);
 $form['signer_doctor_id'] = (int)($form['signer_doctor_id'] ?? 0) > 0 ? (string)(int)$form['signer_doctor_id'] : '';
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    // A doctor's letter saved with no title prints the doctor's: show it here too.
+    $form['signer_title'] = (string)($letters->inLanguage($form, $cfg)['signer_title'] ?? '');
+}
 // After a failed save keep the original suggestion: if the number field still
 // shows it, the save after this one must still treat it as automatic.
 $suggestion = $existing ? '' : (string)($_POST['auto_number'] ?? $letters->suggestNumber(date('Y-m-d'), $cfg));
@@ -181,6 +194,16 @@ require_once __DIR__ . '/../includes/header.php';
 
                 <input type="hidden" name="design" value="modern">
 
+                <div class="ltf-lang" role="radiogroup" aria-labelledby="ltfLangLabel">
+                    <b id="ltfLangLabel"><i class="fas fa-language"></i> زمانی نوسراو</b>
+                    <div class="ltf-lang-pick">
+                        <?php foreach (OfficialLetter::LANGS as $code => $label): ?>
+                        <label><input type="radio" name="lang" value="<?= $code ?>" <?= $form['lang'] === $code ? 'checked' : '' ?>><span><?= $label ?></span></label>
+                        <?php endforeach; ?>
+                    </div>
+                    <div class="form-hint">کوردی: «ژمارە، بەروار، بابەت». عەرەبی: «العدد، التاريخ، الموضوع». ئینگلیزی: «Number, Date, Subject» لە لای چەپ. دەقەکە خۆت بەو زمانە دەینووسیت.</div>
+                </div>
+
                 <div class="ltf-step"><span>١</span> ژمارە و ڕێکەوت</div>
                 <div class="form-row">
                     <div class="form-group">
@@ -200,7 +223,7 @@ require_once __DIR__ . '/../includes/header.php';
                 <div class="ltf-step"><span>٢</span> بۆ کێیە؟ (لایەنی پەیوەندیدار)</div>
                 <div class="form-group">
                     <input type="text" name="recipient" class="form-control" maxlength="255" required list="ltfRecipients"
-                           placeholder="نموونە: بەڕێوەبەرایەتی باجی دەرامەت" value="<?= $h($form['recipient']) ?>">
+                           placeholder="نموونە: بەڕێوەبەرایەتی باجی دەرامەت" data-ph-en="e.g. To whom it may concern" data-ph-ar="مثال: إلى من يهمه الأمر" value="<?= $h($form['recipient']) ?>">
                     <datalist id="ltfRecipients">
                         <?php foreach ($recipientOptions as $r): ?><option value="<?= $h($r) ?>"><?php endforeach; ?>
                     </datalist>
@@ -210,13 +233,13 @@ require_once __DIR__ . '/../includes/header.php';
                 <div class="ltf-step"><span>٣</span> بابەت</div>
                 <div class="form-group">
                     <input type="text" name="subject" class="form-control" maxlength="255" required
-                           placeholder="نموونە: داواکاری لێخۆشبوون لە غەرامە" value="<?= $h($form['subject']) ?>">
+                           placeholder="نموونە: داواکاری لێخۆشبوون لە غەرامە" data-ph-en="e.g. Support letter" data-ph-ar="مثال: كتاب تأييد" value="<?= $h($form['subject']) ?>">
                 </div>
 
                 <div class="ltf-step"><span>٤</span> دەقی نوسراوەکە</div>
                 <div class="form-group">
                     <textarea name="body" id="ltfBody" class="form-control ltf-body" rows="11" required
-                              placeholder="بەڕێزتان ئاگادار دەکەینەوە کە..."><?= $h($form['body']) ?></textarea>
+                              placeholder="بەڕێزتان ئاگادار دەکەینەوە کە..." data-ph-en="This is to certify that ..." data-ph-ar="نؤيد لكم بأن ..."><?= $h($form['body']) ?></textarea>
                     <div class="form-hint">دێڕێکی بەتاڵ = بڕگەیەکی نوێ. ئەو بەشانەی لە نێوان [ ] دان، لە پێشبینیندا زەرد دەبن تا پڕیان بکەیتەوە.</div>
                 </div>
 
@@ -224,13 +247,30 @@ require_once __DIR__ . '/../includes/header.php';
                 <div class="form-group ltf-signer">
                     <label for="ltfSignerPick"><i class="fas fa-user-doctor"></i> بە ناوی کێ دەنووسرێت؟</label>
                     <select id="ltfSignerPick" name="signer_doctor_id" class="form-control">
-                        <option value="" data-name="<?= $h($cfg['letter_default_signer_name']) ?>" data-title="<?= $h($cfg['letter_default_signer_title']) ?>" data-sig="<?= $hasCentreSignature ? 1 : 0 ?>">سەنتەر — واژۆکەری بنەڕەت</option>
-                        <?php foreach ($signers as $s): ?>
-                        <option value="<?= $s['doctor_id'] ?>" data-name="<?= $h($s['signer_name'] ?: $s['doctor_name']) ?>" data-title="<?= $h($s['signer_title']) ?>" data-sig="<?= $s['has_signature'] ? 1 : 0 ?>"
-                            <?= $form['signer_doctor_id'] === (string)$s['doctor_id'] ? 'selected' : '' ?>><?= $h($s['doctor_name']) ?><?= ($s['signer_name'] || $s['signer_title']) ? '' : ' (هێشتا واژۆی بۆ نەنووسراوە)' ?></option>
+                        <?php
+                        // name and title in each language, for the script below
+                        $signerData = function (string $name, string $title, string $code) use ($h) {
+                            return 'data-name-' . $code . '="' . $h($name) . '" data-title-' . $code . '="' . $h($title) . '" ';
+                        };
+                        $centreData = $doctorData = '';
+                        foreach (array_keys(OfficialLetter::LANGS) as $code) {
+                            $centreData .= $signerData(OfficialLetter::defaultText($cfg, 'signer_name', $code), OfficialLetter::defaultText($cfg, 'signer_title', $code), $code);
+                        }
+                        ?>
+                        <option value="" <?= $centreData ?>data-sig="<?= $hasCentreSignature ? 1 : 0 ?>">سەنتەر — واژۆکەری بنەڕەت</option>
+                        <?php foreach ($signers as $s):
+                            $doctorData = '';
+                            foreach (array_keys(OfficialLetter::LANGS) as $code) {
+                                $block = OfficialLetter::signerBlock($s, $code);
+                                $doctorData .= $signerData($block['name'], $block['title'], $code);
+                            }
+                            $titled = OfficialLetter::signerBlock($s, 'ku')['title'] !== '';
+                        ?>
+                        <option value="<?= $s['doctor_id'] ?>" <?= $doctorData ?>data-sig="<?= $s['has_signature'] ? 1 : 0 ?>"
+                            <?= $form['signer_doctor_id'] === (string)$s['doctor_id'] ? 'selected' : '' ?>><?= $h($s['doctor_name']) ?><?= $titled ? '' : ' (هێشتا ناونیشانی بۆ نەنووسراوە)' ?></option>
                         <?php endforeach; ?>
                     </select>
-                    <div class="form-hint">ناو و دێڕەکانی خوارەوەی دکتۆرەکە خۆیان پڕ دەبنەوە، و واژۆی خۆی بەکاردێت.<?php if ($canSettings): ?> <a href="<?= APP_URL ?>/letters/settings.php#ltsDoctors">نووسینی واژۆی دکتۆرەکان</a><?php endif; ?></div>
+                    <div class="form-hint">ناو و ناونیشانی دکتۆرەکە بە زمانی نوسراوەکە خۆیان پڕ دەبنەوە، و واژۆی خۆی بەکاردێت.<?php if ($canSettings): ?> <a href="<?= APP_URL ?>/letters/settings.php#ltsDoctors">نووسینی ناونیشان و واژۆی دکتۆرەکان</a><?php endif; ?></div>
                 </div>
                 <div class="form-row">
                     <div class="form-group">
@@ -242,9 +282,10 @@ require_once __DIR__ . '/../includes/header.php';
                         </datalist>
                     </div>
                     <div class="form-group">
-                        <label for="ltfTitle">دێڕەکانی ژێر ناو <small>(پسپۆڕی، بڕوانامە، پۆست)</small></label>
-                        <textarea id="ltfTitle" name="signer_title" class="form-control" rows="3" maxlength="255"
-                                  placeholder="نموونە: Specialist Orthodontist&#10;BDS, MSc&#10;Lezan Dental Clinics"><?= $h($form['signer_title']) ?></textarea>
+                        <label for="ltfTitle">ناونیشانی دکتۆر <small>(لە ژێر ناوەکە: پلە، پسپۆڕی، پۆست)</small></label>
+                        <textarea id="ltfTitle" name="signer_title" class="form-control" rows="5" maxlength="<?= OfficialLetter::TITLE_MAX ?>"
+                                  placeholder="نموونە: پسپۆڕی چاندنی ددان&#10;بەڕێوەبەری کلینیک" data-ph-en="e.g. Specialist Orthodontist&#10;BDS, MSc" data-ph-ar="مثال: اختصاص زراعة الأسنان"><?= $h($form['signer_title']) ?></textarea>
+                        <div class="form-hint">هەر دێڕێک لە دێڕێکدا؛ بە * دەست پێبکات، نیشانەی شینی لە پێش دادەنرێت. بۆ دکتۆر ئەگەر بەتاڵ بێت، ناونیشانەکەی لە ڕێکخستنەوە دادەنرێت.</div>
                     </div>
                 </div>
                 <div class="ltf-checks">
@@ -324,6 +365,14 @@ require_once __DIR__ . '/../includes/header.php';
 .ltf-tpl-row select { flex: 1; min-width: 0; }
 .ltf-signer { padding: 10px 12px; border-radius: 10px; background: #eef6fb; border: 1px solid #d3e6f2; }
 .ltf-signer label { font-weight: 600; color: #2f5f7f; }
+.ltf-lang { padding: 10px 12px; border-radius: 10px; background: #f0f7f4; border: 1px solid #cfe6db; }
+.ltf-lang b { display: block; margin-bottom: 8px; font-size: 13.5px; color: #1f5f46; }
+.ltf-lang-pick { display: flex; gap: 8px; margin-bottom: 6px; }
+.ltf-lang-pick label { flex: 1; margin: 0; cursor: pointer; }
+.ltf-lang-pick input { position: absolute; opacity: 0; }
+.ltf-lang-pick span { display: block; padding: 8px 12px; text-align: center; font-weight: 700; font-size: 14px; border: 1px solid #cbd5d0; border-radius: 8px; background: #fff; color: #4b5563; }
+.ltf-lang-pick input:checked + span { background: #1f5f46; border-color: #1f5f46; color: #fff; }
+.ltf-lang-pick input:focus-visible + span { outline: 2px solid #2563eb; outline-offset: 2px; }
 .ltf-step { display: flex; align-items: center; gap: 8px; margin: 16px 0 8px; font-weight: 700; font-size: 14px; color: #1f3b63; }
 .ltf-step:first-of-type { margin-top: 4px; }
 .ltf-step span { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: #1f3b63; color: #fff; font-size: 12px; flex-shrink: 0; }
@@ -367,17 +416,59 @@ require_once __DIR__ . '/../includes/header.php';
 
     window.ltfAfter = function (mode) { document.getElementById('ltfAfterField').value = mode; };
 
-    // Choosing who signs fills their name and lines; only their own signature may go on.
+    // Choosing who signs fills their name and title; only their own signature may go on.
     var pick = document.getElementById('ltfSignerPick');
-    pick.addEventListener('change', function () {
+    function signerIn(lang) {
         var o = pick.options[pick.selectedIndex];
-        form.elements['signer_name'].value = o.dataset.name || '';
-        form.elements['signer_title'].value = o.dataset.title || '';
+        return { signer_name: o.getAttribute('data-name-' + lang) || '', signer_title: o.getAttribute('data-title-' + lang) || '' };
+    }
+    pick.addEventListener('change', function () {
+        var o = pick.options[pick.selectedIndex], block = signerIn(lang);
+        form.elements['signer_name'].value = block.signer_name;
+        form.elements['signer_title'].value = block.signer_title;
         var sig = document.getElementById('ltfSig'), has = o.dataset.sig === '1';
         sig.disabled = !has;
         if (!has) sig.checked = false;
         document.getElementById('ltfSigLabel').classList.toggle('is-off', !has);
         dirty = true;
+        syncDirs();
+    });
+
+    // The letter's language: what the form filled in by itself changes with it,
+    // what the writer typed stays.
+    var lang = form.elements['lang'].value;
+    var defaults = <?= json_encode(array_map(function ($code) use ($cfg) {
+        return ['greeting' => OfficialLetter::defaultText($cfg, 'greeting', $code), 'closing' => OfficialLetter::defaultText($cfg, 'closing', $code)];
+    }, array_combine(array_keys(OfficialLetter::LANGS), array_keys(OfficialLetter::LANGS))), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG) ?>;
+    var typed = ['recipient', 'subject', 'body', 'signer_name', 'signer_title', 'cc_list', 'reference_text', 'greeting', 'closing', 'attachments']
+        .map(function (n) { return form.elements[n]; });
+    typed.forEach(function (el) { el.setAttribute('data-ph-ku', el.placeholder); });
+
+    // Each field runs the way its own text does; an empty one the letter's way.
+    function syncDir(el) {
+        el.dir = /[\u0600-\u06FF]/.test(el.value) ? 'rtl' : (/[A-Za-z]/.test(el.value) || lang === 'en' ? 'ltr' : 'rtl');
+    }
+    function syncDirs() {
+        typed.forEach(function (el) {
+            el.placeholder = el.getAttribute('data-ph-' + lang) || '';
+            syncDir(el);
+        });
+    }
+    typed.forEach(function (el) { el.addEventListener('input', function () { syncDir(el); }); });
+    syncDirs();
+
+    form.querySelectorAll('input[name=lang]').forEach(function (radio) {
+        radio.addEventListener('change', function () {
+            var from = lang, to = form.elements['lang'].value;
+            var was = Object.assign({}, defaults[from], signerIn(from)), now = Object.assign({}, defaults[to], signerIn(to));
+            Object.keys(was).forEach(function (f) {
+                var el = form.elements[f], same = function (s) { return s.replace(/\r/g, '').trim(); };
+                if (same(el.value) === same(was[f])) el.value = now[f];
+            });
+            lang = to;
+            syncDirs();
+            dirty = true;
+        });
     });
 
     window.ltfUseTemplate = function () {

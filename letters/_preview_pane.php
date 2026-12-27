@@ -8,7 +8,11 @@
  *   $previewFormId  id of the form to watch
  *   $previewExtra   extra fields to post, e.g. ['sample' => '1']
  *   $previewTitle   caption above the sheet
+ *   $previewLangs   true: a button per language that posts `lang` (a form
+ *                   with its own language field leaves this out);
+ *                   window.ltpSetLang('ku'|'en'|'ar') does the same from a script
  */
+$previewLangs = !empty($previewLangs);
 $previewExtra = $previewExtra ?? [];
 $previewTitle = $previewTitle ?? 'پێشبینین — ئەوەی چاپ دەکرێت';
 ?>
@@ -16,6 +20,13 @@ $previewTitle = $previewTitle ?? 'پێشبینین — ئەوەی چاپ دەک�
     <div class="ltp-bar">
         <span><i class="fas fa-eye"></i> <?= htmlspecialchars($previewTitle) ?></span>
         <span id="ltpState" class="ltp-state"></span>
+        <?php if ($previewLangs): ?>
+        <span class="ltp-langs" role="group" aria-label="زمانی نموونەکە">
+            <?php foreach (OfficialLetter::LANGS as $code => $label): ?>
+            <button type="button" data-lang="<?= $code ?>" aria-pressed="<?= $code === 'ku' ? 'true' : 'false' ?>"><?= $label ?></button>
+            <?php endforeach; ?>
+        </span>
+        <?php endif; ?>
     </div>
     <div class="ltp-wrap" id="ltpWrap">
         <iframe id="ltpFrame" title="پێشبینینی نوسراو" tabindex="-1"></iframe>
@@ -26,8 +37,12 @@ $previewTitle = $previewTitle ?? 'پێشبینین — ئەوەی چاپ دەک�
 .ltp-col { position: sticky; top: 12px; min-width: 0; }
 .ltp-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 13px; font-weight: 600; color: #4b5563; }
 .ltp-state { font-weight: 400; color: #9ca3af; font-size: 12px; }
+.ltp-langs { display: inline-flex; border: 1px solid #cfd6df; border-radius: 8px; overflow: hidden; }
+.ltp-langs button { border: 0; background: #fff; color: #4b5563; padding: 5px 14px; font: inherit; font-size: 12.5px; cursor: pointer; }
+.ltp-langs button[aria-pressed="true"] { background: #1f3b63; color: #fff; }
 .ltp-wrap { position: relative; overflow: hidden; border-radius: 10px; background: #d9dee6; border: 1px solid #cfd6df; height: 600px; }
-#ltpFrame { position: absolute; top: 0; right: 0; width: 830px; height: 1160px; border: 0; transform-origin: top right; background: #d9dee6; }
+/* max-width: responsive.css narrows every iframe to its column, which cut the sheet's left side */
+#ltpFrame { position: absolute; top: 0; right: 0; width: 830px; max-width: none; height: 1160px; border: 0; transform-origin: top right; background: #d9dee6; }
 @media (max-width: 1100px) { .ltp-col { position: static; } }
 </style>
 
@@ -80,6 +95,17 @@ $previewTitle = $previewTitle ?? 'پێشبینین — ئەوەی چاپ دەک�
     form.addEventListener('change', changed);
     window.addEventListener('resize', fit);
     window.ltpRefresh = refresh;
+    window.ltpSetLang = function (lang) {
+        if ((extra.lang || 'ku') === lang) return;
+        extra.lang = lang;
+        document.querySelectorAll('.ltp-langs button').forEach(function (b) {
+            b.setAttribute('aria-pressed', b.dataset.lang === lang ? 'true' : 'false');
+        });
+        refresh();
+    };
+    document.querySelectorAll('.ltp-langs button').forEach(function (b) {
+        b.addEventListener('click', function () { window.ltpSetLang(b.dataset.lang); });
+    });
     fit();
     refresh();
 })();

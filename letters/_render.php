@@ -19,10 +19,27 @@
  *
  * Two designs (the letter's `design`, else letter_default_design):
  *   classic  Kurdish labels, the header/footer from the settings
- *   modern   the clinic's designed letterhead — English Number / Date /
- *            Subject, the logo faded behind the text and a coloured wave
- *            footer with the phones, a QR code and the address
+ *   modern   the clinic's designed letterhead — the logo faded behind the
+ *            text and a coloured wave footer with the phones, a QR code and
+ *            the address
+ *
+ * Three languages for the sheet's own words (the letter's `lang`, LT_WORDS):
+ *   ku  ژمارە / بەروار / بابەت, on the right, right-to-left
+ *   ar  العدد / التاريخ / الموضوع, the same way
+ *   en  Number / Date / Subject, on the left, left-to-right
+ * The letterhead is the same in all of them, and the text is printed as the
+ * writer wrote it.
  */
+
+/** The sheet's own words in each language. */
+const LT_WORDS = [
+    'ku' => ['number' => 'ژمارە', 'date' => 'بەروار', 'subject' => 'بابەت', 'reference' => 'ئاماژە بە %s، ',
+             'attachments' => 'هاوپێچ:', 'cc' => 'وێنەیەک بۆ:', 'title' => 'نوسراوی ژمارە'],
+    'en' => ['number' => 'Number', 'date' => 'Date', 'subject' => 'Subject', 'reference' => 'With reference to %s, ',
+             'attachments' => 'Attachments:', 'cc' => 'CC:', 'title' => 'Letter No.'],
+    'ar' => ['number' => 'العدد', 'date' => 'التاريخ', 'subject' => 'الموضوع', 'reference' => 'إشارة إلى %s، ',
+             'attachments' => 'المرفقات:', 'cc' => 'نسخة منه إلى:', 'title' => 'الكتاب المرقم'],
+];
 
 function lt_e($s): string
 {
@@ -56,10 +73,11 @@ function lt_lines($text): array
 
 /**
  * The body as paragraphs: a blank line starts a new paragraph, a single
- * newline is a line break. «ئاماژە بە …» opens the first paragraph when a
- * reference was given. $mark highlights template blanks like [ناوی نەخۆش].
+ * newline is a line break. «ئاماژە بە …» (in the text's language, $lang) opens
+ * the first paragraph when a reference was given. $mark highlights template
+ * blanks like [ناوی نەخۆش].
  */
-function lt_paragraphs(string $body, string $reference, bool $mark): array
+function lt_paragraphs(string $body, string $reference, bool $mark, string $lang = 'ku'): array
 {
     $body = trim(str_replace(["\r\n", "\r"], "\n", $body));
     $out = [];
@@ -76,7 +94,7 @@ function lt_paragraphs(string $body, string $reference, bool $mark): array
     }
     $reference = trim($reference);
     if ($reference !== '') {
-        $ref = 'ئاماژە بە ' . lt_e($reference) . '، ';
+        $ref = sprintf(LT_WORDS[$lang]['reference'], lt_e($reference));
         if ($out) {
             $out[0] = $ref . $out[0];
         } else {
@@ -110,6 +128,29 @@ function lt_design(array $L, array $cfg): string
 function lt_dir(string $text): string
 {
     return preg_match('/\p{Arabic}/u', $text) ? 'rtl' : 'ltr';
+}
+
+/** The language of the sheet's own words (a key of LT_WORDS), Kurdish when unknown. */
+function lt_lang(array $L): string
+{
+    $lang = $L['lang'] ?? 'ku';
+    return is_string($lang) && isset(LT_WORDS[$lang]) ? $lang : 'ku';
+}
+
+/**
+ * The direction of a piece of a letter in $lang. A Kurdish or Arabic letter
+ * runs right-to-left unless the piece is wholly in Latin letters; an English
+ * one left-to-right, a Kurdish name in it or not, unless most of it is in
+ * Arabic script (a Kurdish letter printed under the English words).
+ */
+function lt_text_dir(string $text, string $lang): string
+{
+    $arabic = preg_match_all('/\p{Arabic}/u', $text);
+    $latin = preg_match_all('/\p{Latin}/u', $text);
+    if ($lang === 'en') {
+        return $arabic > $latin ? 'rtl' : 'ltr';
+    }
+    return $arabic > 0 || $latin === 0 ? 'rtl' : 'ltr';
 }
 
 /** $hex moved $t of the way towards white (0 = unchanged, 1 = white). */
@@ -300,6 +341,14 @@ function lt_modern_icon(string $name, string $color): string
     return '<img class="ltm-icon" src="' . lt_svg_uri($svg) . '" alt="">';
 }
 
+/** The mark before a line of the doctor's card: a small diamond in a diamond. */
+function lt_modern_bullet_svg(string $color): string
+{
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+        . '<path d="M12 1.5 L22.5 12 L12 22.5 L1.5 12 Z" fill="none" stroke="' . $color . '" stroke-width="2"/>'
+        . '<path d="M12 7 L17 12 L12 17 L7 12 Z" fill="' . $color . '"/></svg>';
+}
+
 /** Height (mm) of the coloured band — taller when it carries the QR code. */
 function lt_modern_band_height(array $img): float
 {
@@ -348,11 +397,11 @@ function lt_modern_footer_html(array $cfg, array $img): string
         . '</tr></table>';
 }
 
-/** «هاوپێچ» / «وێنەیەک بۆ» in the language the list itself is written in. */
-function lt_modern_list(string $kuHeading, string $enHeading, $text): string
+/** «هاوپێچ» / «وێنەیەک بۆ» under its heading in the letter's language. */
+function lt_modern_list(string $word, $text, string $lang): string
 {
-    $dir = lt_dir((string)$text);
-    $html = lt_list_html($dir === 'rtl' ? $kuHeading : $enHeading, $text);
+    $dir = lt_text_dir((string)$text, $lang);
+    $html = lt_list_html(LT_WORDS[$lang][$word], $text);
     return $html === '' ? '' : '<div class="ltm-' . $dir . '" dir="' . $dir . '">' . $html . '</div>';
 }
 
@@ -360,6 +409,7 @@ function lt_modern_list(string $kuHeading, string $enHeading, $text): string
 function lt_modern_blocks(array $L, array $cfg, array $img, array $opts): array
 {
     $mark = !empty($opts['preview']);
+    $lang = lt_lang($L);
     $blocks = [];
 
     // ── Letterhead: Kurdish right, logo middle, English left, a bar under ──
@@ -378,22 +428,27 @@ function lt_modern_blocks(array $L, array $cfg, array $img, array $opts): array
         . '<td class="ltm-head-l" align="left" dir="ltr">' . $side($cfg['letter_modern_header_left'], 'en') . '</td>'
         . '</tr></table><div class="ltm-bar"></div>'];
 
-    // ── Number / Date — English, on the left ──
+    // ── ژمارە / بەروار on the right, or Number / Date on the left; then the subject ──
+    $words = LT_WORDS[$lang];
+    $sheetDir = $lang === 'en' ? 'ltr' : 'rtl';
+    $script = $lang === 'en' ? 'en' : 'ku';   // which font: -en Latin, -ku Kurdish and Arabic
     $date = (string)($L['letter_date'] ?? date('Y-m-d'));
     $number = trim((string)($L['letter_number'] ?? ''));
     $blocks[] = ['keep' => true, 'html' =>
-        '<div class="ltm-meta ltm-latin" dir="ltr">'
-        . '<div>Number : <bdi>' . ($number === '' ? '......' : lt_e($number)) . '</bdi></div>'
-        . '<div>Date : <bdi>' . lt_e(date('d/m/Y', strtotime($date) ?: time())) . '</bdi></div>'
+        '<div class="ltm-meta-' . $script . '" dir="' . $sheetDir . '">'
+        . '<div>' . $words['number'] . ' : <bdi>' . ($number === '' ? '......' : lt_e($number)) . '</bdi></div>'
+        . '<div>' . $words['date'] . ' : <bdi dir="ltr">' . lt_e(date('d/m/Y', strtotime($date) ?: time())) . '</bdi></div>'
         . '</div>'];
 
-    $subject = trim(preg_replace('/^subject\s*:\s*/iu', '', trim((string)($L['subject'] ?? ''))));
+    // no label twice when the writer already typed one
+    $subject = trim(preg_replace('/^(subject|بابەت|الموضوع)\s*[:\/]\s*/iu', '', trim((string)($L['subject'] ?? ''))));
     $blocks[] = ['keep' => true, 'html' =>
-        '<div class="ltm-subject" dir="ltr"><span class="ltm-subject-en">Subject : </span>'
-        . '<span class="ltm-subject-' . (lt_dir($subject) === 'rtl' ? 'ku' : 'en') . '">' . lt_e($subject) . '</span></div>'];
+        '<div class="ltm-subject-' . $sheetDir . '" dir="' . $sheetDir . '">'
+        . '<span class="ltm-subject-' . $script . '">' . $words['subject'] . ' : </span>'
+        . '<bdi class="ltm-subject-' . (lt_dir($subject) === 'rtl' ? 'ku' : 'en') . '">' . lt_e($subject) . '</bdi></div>'];
 
     // ── The letter itself, in its own direction (Arabic/Kurdish or English) ──
-    $dir = lt_dir((string)($L['body'] ?? '') . ' ' . (string)($L['recipient'] ?? ''));
+    $dir = lt_text_dir((string)($L['body'] ?? '') . ' ' . (string)($L['recipient'] ?? ''), $lang);
     $box = function (string $class, string $html) use ($dir) {
         return '<div class="' . $class . ' ltm-' . $dir . '" dir="' . $dir . '">' . $html . '</div>';
     };
@@ -405,7 +460,7 @@ function lt_modern_blocks(array $L, array $cfg, array $img, array $opts): array
     if ($greeting !== '') {
         $blocks[] = ['keep' => true, 'html' => $box('ltm-p', lt_e($greeting))];
     }
-    foreach (lt_paragraphs((string)($L['body'] ?? ''), (string)($L['reference_text'] ?? ''), $mark) as $p) {
+    foreach (lt_paragraphs((string)($L['body'] ?? ''), (string)($L['reference_text'] ?? ''), $mark, $dir === 'ltr' ? 'en' : ($lang === 'ar' ? 'ar' : 'ku')) as $p) {
         $blocks[] = ['keep' => false, 'html' => $box('ltm-p', $p)];
     }
     $closing = trim((string)($L['closing'] ?? ''));
@@ -413,14 +468,27 @@ function lt_modern_blocks(array $L, array $cfg, array $img, array $opts): array
         $blocks[] = ['keep' => true, 'html' => $box('ltm-p', lt_e($closing))];
     }
 
-    // ── Signer: name and details as lines, signature and seal beside them ──
-    $name = trim((string)($L['signer_name'] ?? ''));
+    // ── Signer, as on a doctor's card: the name large in the middle of its
+    //    block, the title lines small under it — centred, or a list with the
+    //    card's blue mark for the lines the writer starts with * (or - •).
+    //    Signature and seal beside it. The block is on the right in a Kurdish
+    //    or Arabic letter, on the left in an English one. ──
+    $name = preg_replace('/^(د|Dr)\.(?=\S)/iu', '$1. ', trim((string)($L['signer_name'] ?? '')));
     $titleLines = lt_lines($L['signer_title'] ?? '');
-    $signDir = lt_dir($name . ' ' . implode(' ', $titleLines));
-    $lang = $signDir === 'rtl' ? 'ku' : 'en';
-    $text = '<div class="ltm-sign-name-' . $lang . ' ltm-' . $signDir . '">' . ($name !== '' ? lt_e($name) : '&nbsp;') . '</div>';
+    $signText = $name . ' ' . implode(' ', $titleLines);
+    $signDir = $lang === 'en' && $dir === 'ltr' ? 'ltr' : lt_text_dir($signText, $lang);
+    $signFont = lt_dir($signText) === 'rtl' ? 'ku' : 'en';
+    // A row per line: mPDF gives everything in one cell one alignment.
+    $row = function (string $class, string $align, string $html) use ($signDir) {
+        return '<tr><td class="ltm-sign-row" align="' . $align . '"><div class="' . $class . '" dir="' . $signDir . '" style="text-align: ' . $align . '">' . $html . '</div></td></tr>';
+    };
+    $text = $row('ltm-sign-name-' . $signFont, 'center', $name !== '' ? '<bdi>' . lt_e($name) . '</bdi>' : '&nbsp;');
+    $bullet = '<img class="ltm-bullet" src="' . lt_svg_uri(lt_modern_bullet_svg($cfg['letter_modern_color'])) . '" alt="">';
     foreach ($titleLines as $line) {
-        $text .= '<div class="ltm-sign-line-' . $lang . ' ltm-' . $signDir . '">' . lt_e($line) . '</div>';
+        $item = preg_replace('/^[*•◆◈-]\s*/u', '', $line);
+        $text .= $item === $line
+            ? $row('ltm-sign-line-' . $signFont, 'center', '<bdi>' . lt_e($line) . '</bdi>')
+            : $row('ltm-sign-line-' . $signFont, $signDir === 'rtl' ? 'right' : 'left', $bullet . '&nbsp;<bdi>' . lt_e($item) . '</bdi>');
     }
     $images = '';
     if (!empty($L['show_signature']) && !empty($img['signature'])) {
@@ -431,12 +499,12 @@ function lt_modern_blocks(array $L, array $cfg, array $img, array $opts): array
     }
     $blocks[] = ['keep' => true, 'html' =>
         '<table class="ltm-sign" dir="' . $signDir . '"><tr>'
-        . '<td class="ltm-sign-text" align="' . ($signDir === 'rtl' ? 'right' : 'left') . '">' . $text . '</td>'
+        . '<td class="ltm-sign-text"><table class="ltm-sign-tbl" dir="' . $signDir . '">' . $text . '</table></td>'
         . '<td class="ltm-sign-imgs" align="center">' . $images . '</td>'
         . '</tr></table>'];
 
-    $att = lt_modern_list('هاوپێچ:', 'Attachments:', $L['attachments'] ?? '');
-    $cc = lt_modern_list('وێنەیەک بۆ:', 'CC:', $L['cc_list'] ?? '');
+    $att = lt_modern_list('attachments', $L['attachments'] ?? '', $lang);
+    $cc = lt_modern_list('cc', $L['cc_list'] ?? '', $lang);
     if ($att !== '' || $cc !== '') {
         $blocks[] = ['keep' => true, 'html' => $att . $cc];
     }
@@ -449,6 +517,7 @@ function lt_modern_css(array $cfg, bool $forPdf): string
     $c = $cfg['letter_modern_color'];
     $soft = lt_tint($c, 0.3);
     $ink = '#3a4450';
+    $grey = '#4b5563';
     $latin = $forPdf ? 'dejavusanscondensed' : "'Segoe UI', Arial, sans-serif";
     // One class per element and no «.a .b» selectors: mPDF ignores those and
     // does not pass fonts from a table cell down to the text inside it.
@@ -464,8 +533,10 @@ function lt_modern_css(array $cfg, bool $forPdf): string
 .ltm-h1-en { font-family: {$latin}; font-size: 19pt; font-weight: bold; color: {$c}; letter-spacing: 0.4pt; line-height: 1.2; text-align: left; }
 .ltm-h2-en { font-family: {$latin}; font-size: 9.5pt; font-weight: bold; color: {$soft}; letter-spacing: 1pt; line-height: 1.5; text-align: left; }
 .ltm-bar { margin-top: 4mm; border-top: 1.1mm solid {$c}; height: 0; }
-.ltm-meta { margin-top: 8mm; font-family: {$latin}; text-align: left; direction: ltr; font-size: 12.5pt; font-weight: bold; color: {$ink}; line-height: 1.6; }
-.ltm-subject { margin-top: 6mm; text-align: center; font-size: 13pt; color: {$ink}; }
+.ltm-meta-en { margin-top: 8mm; font-family: {$latin}; text-align: left; direction: ltr; font-size: 12.5pt; font-weight: bold; color: {$ink}; line-height: 1.6; }
+.ltm-meta-ku { margin-top: 8mm; text-align: right; direction: rtl; font-size: 13pt; font-weight: bold; color: {$ink}; line-height: 1.6; }
+.ltm-subject-ltr { margin-top: 6mm; text-align: center; direction: ltr; font-size: 13pt; color: {$ink}; }
+.ltm-subject-rtl { margin-top: 6mm; text-align: center; direction: rtl; font-size: 13pt; color: {$ink}; }
 .ltm-subject-en { font-family: {$latin}; font-size: 13pt; font-weight: bold; color: {$ink}; }
 .ltm-subject-ku { font-size: 13pt; font-weight: bold; color: {$ink}; }
 .ltm-rtl { text-align: right; direction: rtl; }
@@ -473,11 +544,16 @@ function lt_modern_css(array $cfg, bool $forPdf): string
 .ltm-to { margin-top: 12mm; font-weight: bold; }
 .ltm-p { margin-top: 2mm; line-height: 1.9; }
 .ltm-sign { width: 100%; border-collapse: collapse; margin-top: 16mm; }
-.ltm-sign-text { width: 60%; vertical-align: top; padding: 0; }
-.ltm-sign-imgs { width: 40%; vertical-align: bottom; text-align: center; padding: 0; }
-.ltm-sign-name-en, .ltm-sign-line-en { font-family: {$latin}; font-size: 12.5pt; font-weight: bold; color: {$ink}; line-height: 1.6; }
-.ltm-sign-name-ku, .ltm-sign-line-ku { font-size: 13pt; font-weight: bold; color: {$ink}; line-height: 1.6; }
-.ltm-sign-img { height: 20mm; max-width: 62mm; }
+.ltm-sign-text { width: 66%; vertical-align: top; padding: 0; }
+.ltm-sign-imgs { width: 34%; vertical-align: bottom; text-align: center; padding: 0; }
+.ltm-sign-name-en { font-family: {$latin}; font-size: 15pt; font-weight: bold; color: {$c}; line-height: 1.6; }
+.ltm-sign-name-ku { font-size: 16pt; font-weight: bold; color: {$c}; line-height: 1.6; }
+.ltm-sign-line-en { font-family: {$latin}; font-size: 9pt; color: {$grey}; line-height: 1.5; }
+.ltm-sign-line-ku { font-size: 9.5pt; color: {$grey}; line-height: 1.5; }
+.ltm-sign-tbl { width: 100%; border-collapse: collapse; }
+.ltm-sign-row { padding: 0; }
+.ltm-bullet { width: 2.6mm; height: 2.6mm; vertical-align: middle; }
+.ltm-sign-img { height: 20mm; max-width: 56mm; }
 .ltm-seal-img { height: 23mm; }
 .ltm-foot { width: 100%; border-collapse: collapse; }
 .ltm-foot-r, .ltm-foot-l { width: 40%; vertical-align: middle; padding: 0; }
@@ -494,7 +570,8 @@ function lt_modern_css(array $cfg, bool $forPdf): string
 " . ($forPdf
         ? ".ltm-h1-ku { text-outline: 0.09mm {$c}; }
 .ltm-h2-ku { text-outline: 0.05mm {$soft}; }
-.ltm-to, .ltm-subject-ku, .ltm-sign-name-ku, .ltm-sign-line-ku { text-outline: 0.07mm #111111; }
+.ltm-to, .ltm-meta-ku, .ltm-subject-ku { text-outline: 0.07mm #111111; }
+.ltm-sign-name-ku { text-outline: 0.09mm {$c}; }
 .ltm-foot-addr { text-outline: 0.03mm #ffffff; }
 "
         : ".ltm-qr-img { display: block; }
@@ -590,7 +667,7 @@ function lt_document(array $L, array $cfg, array $img, array $opts = []): string
     }
 
     return '<!DOCTYPE html>
-<html lang="ku" dir="rtl">
+<html lang="' . ($isModern ? lt_lang($L) : 'ku') . '" dir="rtl">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -616,6 +693,10 @@ body { background: #e4e8ee; -webkit-print-color-adjust: exact; print-color-adjus
 .lt-toolbar a:hover, .lt-toolbar button:hover { filter: brightness(1.12); }
 .lt-notice { max-width: 210mm; margin: 12px auto 0; padding: 10px 14px; border-radius: 6px; background: #fef2f2; color: #991b1b; font-family: var(--app-font-family, Tahoma), sans-serif; font-size: 14px; }
 .lt-notice.is-ok { background: #ecfdf5; color: #065f46; }
+.lt-notice.is-info { background: #eff6ff; color: #1e40af; }
+.lt-langs { display: inline-flex; align-items: center; gap: 6px; color: #d1d5db; font-size: 14px; }
+.lt-toolbar .lt-langs a { padding: 8px 12px; }
+.lt-toolbar .lt-langs a.is-on { background: #fff; color: #1f2937; font-weight: bold; }
 body.lt-is-preview { background: #d9dee6; }
 body.lt-is-preview .lt-sheet { margin: 0 auto; }
 .lt-frame { position: relative; z-index: 1; }
@@ -687,7 +768,7 @@ function lt_pdf(array $L, array $cfg, array $img, array $opts = []): \Mpdf\Mpdf
         'autoScriptToLang'  => true,
     ]);
     $mpdf->SetDirectionality('rtl');
-    $mpdf->SetTitle('نوسراوی ژمارە ' . ($L['letter_number'] ?? ''));
+    $mpdf->SetTitle(LT_WORDS[lt_lang($L)]['title'] . ' ' . ($L['letter_number'] ?? ''));
     $mpdf->SetCreator(defined('APP_NAME') ? APP_NAME : 'Official letters');
 
     $footer = lt_footer_html($cfg, $img, $opts);
