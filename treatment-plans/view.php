@@ -58,6 +58,9 @@ $canWrite    = $perm->can('treatment_plan.write') && (!$restrictedDoctor || $isE
 $canTransfer = $perm->can('treatment_plan.transfer') && $treatingId !== null
     && (!$restrictedDoctor || $isTreatingDoctor);
 $isEditable  = $canWrite && $planIsOpen;
+// ئیشی تەواوبوو, as on the case page (ajax/treatment_plan.php set_items_done).
+$canMarkWorkDone  = $auth->isAdmin() || $auth->isDoctor();
+$canMarkMovedWork = $canMarkWorkDone && (!$restrictedDoctor || $isTreatingDoctor);
 $canDesignate = $canWrite && $planIsOpen;
 $canChoose    = $perm->can('treatment_plan.assign') && $planIsOpen && $designState !== 'undecided'
     && ($plan['treating_mode'] ?? null) === TreatmentPlan::MODE_DOCTORS;
@@ -355,6 +358,8 @@ $ownAppt = $liveAppointment && $canBook && (int)$liveAppointment['doctor_id'] ==
             <!-- Whole-arch / toothless jobs strip (part of the chart) -->
             <div id="chartServiceWork" class="chart-service-work" aria-live="polite"></div>
 
+            <?php // ئیشی تەواوبوو: how much of the plan's work is done; hidden until a first ✓ (assets/js/work-done.js) ?>
+            <div class="wd-progress" id="workDoneProgress" role="status" hidden></div>
             <div class="dental-chart-container smart-dental-chart" id="smartDentalChart">
                 <?php
                 $dentitionPaneMeta = [
@@ -433,6 +438,8 @@ $ownAppt = $liveAppointment && $canBook && (int)$liveAppointment['doctor_id'] ==
     box-shadow: 0 0 0 3px rgba(13,148,136,.22), 0 10px 22px rgba(13,148,136,.14);
 }
 .smart-dental-chart .tooth.bulk-selected .tooth-number { background: #0d9488 !important; color: #fff !important; }
+/* the quadrants under each other: a thin line between them, not the tall one of the side-by-side chart */
+@media (max-width: 900px) { .smart-dental-chart .quadrant-divider { height: 1px; margin: 3px 0; } }
 .pv-chart-adds { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 /* ── چارت و چارەسەر: the chart on the right, the treatments on the left, as
    «چارت و وەسڵ» on a case (cases/view.php .cw-*). The chart stays in view

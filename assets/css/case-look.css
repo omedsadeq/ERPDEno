@@ -423,7 +423,7 @@
     border-color: #3b82f6; background: #eff6ff; box-shadow: 0 0 0 3px rgba(59, 130, 246, .14);
 }
 .smart-dental-chart .teeth-row .tooth .tooth-state {
-    position: absolute; top: 6px; right: 6px; width: 11px; height: 11px; border-radius: 50%;
+    position: absolute; top: -4px; right: -4px; width: 11px; height: 11px; border-radius: 50%;   /* on the corner, clear of the number */
     box-shadow: 0 0 0 2px #fff, 0 1px 3px rgba(15, 23, 42, .25); z-index: 4;
 }
 .smart-dental-chart .jaw-section--upper .tooth .treatment-count.has-ico,
@@ -434,6 +434,65 @@
 .smart-dental-chart .chart-legend-states { flex-basis: 100%; display: flex; justify-content: center; gap: 16px; margin-top: 2px; font-size: 12px; font-weight: 700; color: #475569; }
 .smart-dental-chart .chart-legend-states span { display: inline-flex; align-items: center; gap: 6px; }
 .smart-dental-chart .chart-legend-states i { width: 10px; height: 10px; border-radius: 50%; box-shadow: 0 0 0 2px #fff, 0 0 0 3px #e2e8f0; }
+
+/* ── ئیشی تەواوبوو: the doctor's ✓ on work that is done (assets/js/work-done.js,
+   tooth-art.js). Always the same green ✓ — never the state dot's colours alone ── */
+.wd-mark {
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 17px; height: 17px; padding: 0 3px;
+    box-sizing: border-box; border-radius: 999px; background: linear-gradient(180deg, #1b9234, #0c661d); color: #fff; font-size: 9px; font-weight: 800; line-height: 1; vertical-align: middle;
+}
+.wd-mark.is-part { background: linear-gradient(180deg, #7a35dd, #5718b5); padding: 0 6px; font-size: 10.5px; font-weight: 900; }
+.wd-mark.is-todo { background: #fff; box-shadow: inset 0 0 0 2.5px #5f6b82; }
+/* one height for all three: a green ✓, a purple «1/2», a grey ring */
+.smart-dental-chart .teeth-row .tooth .tooth-done {
+    position: absolute; bottom: calc(100% + 5px); left: 50%; transform: translateX(-50%); z-index: 5;
+    display: grid; place-items: center; box-sizing: border-box;
+    min-width: 20px; height: 20px; padding: 0; border-radius: 999px; background: linear-gradient(180deg, #1b9234, #0c661d); color: #fff;
+    box-shadow: 0 2px 4px rgba(12, 102, 29, .28); font-size: 11px; font-weight: 800; line-height: 1; pointer-events: none;
+}
+.smart-dental-chart .teeth-row .tooth .tooth-done.is-part { padding: 0 7px; background: linear-gradient(180deg, #7a35dd, #5718b5); box-shadow: 0 2px 4px rgba(87, 24, 181, .28); font-size: 12px; font-weight: 900; }
+.smart-dental-chart .teeth-row .tooth .tooth-done.is-todo { width: 20px; background: #fff; border: 2.5px solid #5f6b82; box-shadow: none; }
+/* its own line over the numbers, always kept, so a first ✓ does not push the chart */
+.smart-dental-chart .teeth-row { padding-top: 28px; }
+/* how much of the case's work is done; hidden until something is marked */
+.wd-progress { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 0 0 10px; font-size: 13px; font-weight: 800; color: #166534; }
+.wd-progress[hidden] { display: none; }
+.wd-progress-bar { width: 120px; height: 7px; border-radius: 999px; background: #dcfce7; overflow: hidden; }
+.wd-progress-bar i { display: block; height: 100%; border-radius: inherit; background: #15803d; transition: width .2s ease-out; }
+/* the receipt row's own button */
+.rt-desc-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rt-desc-line > span { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 768px) { .rt-desc-line { flex-wrap: wrap; } }   /* under the name, which then keeps its words whole */
+.wd-pill {
+    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; min-height: 28px; padding: 3px 10px; box-sizing: border-box;
+    border: 1.5px solid #cbd5e1; border-radius: 999px; background: #fff; color: #475569;
+    font: inherit; font-size: 12px; font-weight: 700; line-height: 1.2; white-space: nowrap; cursor: pointer;
+    transition: background-color .15s ease-out, border-color .15s ease-out, color .15s ease-out;
+}
+/* an empty ring until it is done, so an unmarked row never reads as done */
+.wd-pill i { width: 14px; height: 14px; display: grid; place-items: center; box-sizing: border-box; border: 1.5px solid currentColor; border-radius: 50%; font-size: 8px; }
+.wd-pill:not(.is-done):not(.is-part) i::before { content: none; }
+.wd-pill:hover { border-color: #15803d; color: #15803d; }
+.wd-pill.is-part { border-color: #5718b5; background: linear-gradient(180deg, #7a35dd, #5718b5) border-box; color: #fff; }
+.wd-pill.is-done { border-color: #0c661d; background: linear-gradient(180deg, #1b9234, #0c661d) border-box; color: #fff; }
+.wd-pill:focus-visible, .tw-done:focus-visible, .wd-all:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+.wd-pill.is-static { cursor: default; }
+.wd-pill[aria-busy="true"], .tw-done[aria-busy="true"], .wd-all[aria-busy="true"] { opacity: .55; pointer-events: none; }
+/* the ✓ in a tooth's card */
+.tw-done {
+    width: 32px; height: 32px; flex-shrink: 0; display: grid; place-items: center; box-sizing: border-box; padding: 0;
+    border: 1.5px solid #cbd5e1; border-radius: 50%; background: #fff; color: #94a3b8; font-size: 13px;
+}
+button.tw-done { cursor: pointer; transition: background-color .15s ease-out, border-color .15s ease-out, color .15s ease-out; }
+button.tw-done:hover { border-color: #15803d; color: #15803d; }
+.tw-done.is-on, button.tw-done.is-on:hover { border-color: #15803d; background: #15803d; color: #fff; }
+.tw-name small.tw-done-by { color: #15803d; font-weight: 700; }
+.wd-all { display: block; width: 100%; padding: 11px; border: 0; border-top: 1px solid #eef2f7; background: #f0fdf4; color: #166534; font: inherit; font-size: 13px; font-weight: 800; cursor: pointer; }
+.wd-all:hover { background: #dcfce7; }
+.wd-all.is-off { background: #fff; color: #64748b; font-weight: 700; }
+@media (pointer: coarse), (max-width: 768px) { .tw-done { width: 44px; height: 44px; } .wd-pill { min-height: 40px; padding-inline: 14px; } }
+@media print { .wd-pill, .wd-progress { display: none; } }
+@media (prefers-reduced-motion: reduce) { .wd-pill, .tw-done, .wd-progress-bar i { transition: none; } }
 
 /* «ئیشی ئەرک» — the whole-arch dialog and its chart button, on the case and
    the treatment plan alike */

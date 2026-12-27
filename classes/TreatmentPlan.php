@@ -270,20 +270,131 @@ class TreatmentPlan
 
     public function getItems(int $planId): array
     {
-        return $this->db->fetchAll(
+        $items = $this->db->fetchAll(
             "SELECT i.*,
                     t.category,
                     t.icon,
                     c.case_number AS transferred_case_number,
-                    tu.full_name AS transferred_by_name
+                    tu.full_name AS transferred_by_name,
+                    du.full_name AS done_by_name
              FROM treatment_plan_items i
              LEFT JOIN treatments t ON t.id = i.treatment_id
              LEFT JOIN cases c ON c.id = i.transferred_case_id
              LEFT JOIN users tu ON tu.id = i.transferred_by
+             LEFT JOIN users du ON du.id = i.done_by
              WHERE i.plan_id = :pid
              ORDER BY i.sort_order, i.id",
             ['pid' => $planId]
         );
+        // ئیشی تەواوبوو: moved work carries its ✓ on the case, planned work its own.
+        $moved = in_array('transferred', array_column($items, 'status'), true) ? $this->movedWork($planId) : [];
+        foreach ($items as &$item) {
+            if ($item['status'] !== 'transferred') {
+                continue;
+            }
+            $rows = $moved[(int)$item['id']] ?? [];
+            $mark = CaseManager::carriedDone($rows, null);
+            $item['done_at'] = $mark['done_at'];
+            $item['done_by'] = $mark['done_by'];
+            $item['done_by_name'] = $mark['done_by'] === null ? null
+                : (array_column($rows, 'done_by_name', 'done_by')[$mark['done_by']] ?? null);
+        }
+        unset($item);
+        return $items;
+    }
+
+    /**
+     * The case rows each moved item became, by item id. An edit on the case
+     * rewrites a row under a new id; then it is found by its work and tooth, and
+     * the item counts as done only when every such row is.
+     */
+    private function movedWork(int $planId): array
+    {
+        $rows = $this->db->fetchAll(
+            "SELECT i.id AS item_id, x.id, x.case_id, x.tooth_number, x.done_at, x.done_by, u.full_name AS done_by_name
+             FROM treatment_plan_items i
+             LEFT JOIN case_treatments l ON l.id = i.transferred_treatment_id AND l.case_id = i.transferred_case_id
+             JOIN case_treatments x ON x.case_id = i.transferred_case_id AND x.status <> 'cancelled'
+                  AND (x.id = l.id OR (l.id IS NULL AND x.treatment_name = i.treatment_name
+                       AND x.tooth_number <=> i.tooth_number AND x.arch_type = i.arch_type))
+             LEFT JOIN users u ON u.id = x.done_by
+             WHERE i.plan_id = :pid AND i.status = 'transferred'",
+            ['pid' => $planId]
+        );
+        $by = [];
+        foreach ($rows as $row) {
+            $by[(int)$row['item_id']][] = $row;
+        }
+        return $by;
+    }
+
+    /**
+     * ئیشی تەواوبوو: mark work of this plan as done, or take the mark off — all
+     * of it or none. Work still planned keeps the mark itself; work already
+     * moved is marked on its case, so the two pages never disagree. No price,
+     * total or status is touched.
+     */
+    public function setItemsDone(int $planId, array $itemIds, bool $done, int $userId): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $itemIds))));
+        if (!$ids) {
+            return ['success' => false, 'message' => 'هیچ ئیشێک هەڵنەبژێردراوە'];
+        }
+        $gone = 'ئیشەکە نەدۆزرایەوە — پەڕەکە نوێ بکەرەوە';
+        try {
+            $this->db->beginTransaction();
+            $plan = $this->db->fetch('SELECT status FROM treatment_plans WHERE id = :id', ['id' => $planId]);
+            if (!$plan || $plan['status'] === 'cancelled') {
+                throw new RuntimeException($plan ? 'ئەم پلانە هەڵوەشێنراوەتەوە' : 'پلان نەدۆزرایەوە');
+            }
+            $items = $this->db->fetchAll(
+                "SELECT id, status, done_at, done_by FROM treatment_plan_items
+                 WHERE plan_id = ? AND id IN (" . implode(',', array_fill(0, count($ids), '?')) . ")
+                   AND status <> 'cancelled' FOR UPDATE",
+                array_merge([$planId], $ids)
+            );
+            if (count($items) !== count($ids)) {
+                throw new RuntimeException($gone);
+            }
+            $new = $done
+                ? ['done_at' => date('Y-m-d H:i:s'), 'done_by' => $userId]
+                : ['done_at' => null, 'done_by' => null];
+            $moved = in_array('transferred', array_column($items, 'status'), true) ? $this->movedWork($planId) : [];
+            $onCase = [];
+            $changed = 0;
+            foreach ($items as $item) {
+                if ($item['status'] === 'transferred') {
+                    if (empty($moved[(int)$item['id']])) {
+                        throw new RuntimeException('ئەم ئیشە لە کەیسەکەدا نەماوە');
+                    }
+                    foreach ($moved[(int)$item['id']] as $row) {
+                        $onCase[(int)$row['case_id']][] = (int)$row['id'];
+                    }
+                    continue;
+                }
+                if (($item['done_at'] !== null) === $done) {
+                    continue;
+                }
+                $this->db->update('treatment_plan_items', $new, 'id = :id', ['id' => (int)$item['id']]);
+                AuditLog::log(
+                    $done ? 'plan_item_done' : 'plan_item_undone', 'treatment_plan_items', (int)$item['id'],
+                    ['done_at' => $item['done_at'], 'done_by' => $item['done_by']], $new
+                );
+                $changed++;
+            }
+            foreach ($onCase as $caseId => $rowIds) {
+                $res = (new CaseManager())->setTreatmentsDone($caseId, $rowIds, $done, $userId);
+                if (empty($res['success'])) {
+                    throw new RuntimeException($res['message'] ?? $gone);
+                }
+                $changed += $res['changed'];
+            }
+            $this->db->commit();
+            return ['success' => true, 'changed' => $changed];
+        } catch (Exception $e) {
+            $this->db->rollback();
+            return ['success' => false, 'message' => $e->getMessage()];
+        }
     }
 
     // ================================================================
@@ -881,6 +992,9 @@ class TreatmentPlan
                     'discount'       => (float)$item['discount'],
                     'notes'          => $item['notes'],
                     'performed_by'   => $treatingId,
+                    // ئیشی تەواوبوو: done on the plan is done on the case, with its day
+                    'done_at'        => $item['done_at'],
+                    'done_by'        => $item['done_by'] !== null ? (int)$item['done_by'] : null,
                 ]);
                 if (empty($res['success'])) {
                     throw new Exception($res['message'] ?? 'هەڵە لە گواستنەوەی ئایتم');

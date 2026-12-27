@@ -6,6 +6,7 @@
 require_once __DIR__ . '/config/config.php';
 require_once __DIR__ . '/classes/Database.php';
 require_once __DIR__ . '/classes/Auth.php';
+require_once __DIR__ . '/classes/CaseManager.php';
 require_once __DIR__ . '/services/InvoicePdfService.php';
 
 $db = Database::getInstance();
@@ -61,13 +62,17 @@ $activePatient   = is_numeric($patientIn) ? intval($patientIn) : null;
 $activeTreatment = is_numeric($treatmentIn) ? intval($treatmentIn) : null;
 
 $start = $rangeFrom . ' 00:00:00'; $end = $rangeTo . ' 23:59:59';
-$where  = "ct.created_at BETWEEN :start AND :end";
+// «تەواو بووە» is dated by the day it was marked done, everything else by the day
+// the work was entered: this month's finished work is what was finished in it.
+$workStatus = CaseManager::WORK_STATUS_SQL;
+$dateCol = $status === 'completed' ? 'ct.done_at' : 'ct.created_at';
+$where  = "{$dateCol} BETWEEN :start AND :end";
 $params = ['start' => $start, 'end' => $end];
 if ($activeDoctor)    { $where .= " AND pf.doctor_id = :doc";    $params['doc']  = $activeDoctor; }
 if ($activePatient)   { $where .= " AND p.id = :pat";             $params['pat']  = $activePatient; }
 if ($activeTreatment) { $where .= " AND ct.treatment_id = :tid";  $params['tid']  = $activeTreatment; }
 if ($category !== 'all') { $where .= " AND t.category = :cat";    $params['cat']  = $category; }
-if ($status !== 'all')   { $where .= " AND ct.status = :st";      $params['st']   = $status; }
+if ($status !== 'all')   { $where .= " AND {$workStatus} = :st";      $params['st']   = $status; }
 
 $joins = "
     FROM case_treatments ct
@@ -119,7 +124,7 @@ $categoryColors = [
     'bridge'=>'#0891b2','implant'=>'#ea580c','orthodontic'=>'#be185d',
     'whitening'=>'#84cc16','cosmetic'=>'#e11d48','surgery'=>'#991b1b','other'=>'#64748b',
 ];
-$statusLabels = ['pending'=>'چاوەڕوان','approved'=>'پەسەند','completed'=>'تەواوبوو','cancelled'=>'هەڵوەشاوە'];
+$statusLabels = ['pending'=>'تەواو نەبووە','approved'=>'پەسەند','completed'=>'تەواو بووە','cancelled'=>'هەڵوەشاوە'];
 
 // Meta labels
 $metaParts = [];
@@ -252,6 +257,29 @@ else {
     $html .= '</tbody></table>';
 }
 $html .= '</td></tr></table>';
+
+// ئیشی تەواوبوو / تەواونەبوو: the work itself, one line each, with its price —
+// the figures above only count it.
+if (in_array($status, ['completed', 'pending'], true) && $total > 0) {
+    $workRows = $db->fetchAll(
+        "SELECT DATE({$dateCol}) AS work_day, p.full_name AS patient_name, u.full_name AS doctor_name,
+                ct.treatment_name, ct.tooth_number, ct.quantity, ct.final_price, c.case_number
+         $joins WHERE $where ORDER BY {$dateCol}, ct.id LIMIT 500", $params);
+    $html .= '<h3>لیستی ئیشەکان — ' . $statusLabels[$status] . ' (' . count($workRows) . ($total > count($workRows) ? ' لە ' . $total : '') . ')</h3>
+        <table class="t"><thead><tr><th>#</th><th>' . ($status === 'completed' ? 'ڕۆژی تەواوبوون' : 'ڕۆژی تۆمارکردن') . '</th><th>نەخۆش</th><th>کەیس</th><th>دکتۆر</th><th>چارەسەر</th><th>ددان</th><th>ژمارە</th><th>نرخ</th></tr></thead><tbody>';
+    $workSum = 0;
+    foreach ($workRows as $i => $r) {
+        $workSum += (float)$r['final_price'];
+        $html .= '<tr><td>' . ($i + 1) . '</td><td>' . htmlspecialchars($r['work_day']) . '</td>
+            <td style="text-align:start;"><strong>' . htmlspecialchars($r['patient_name']) . '</strong></td>
+            <td>' . htmlspecialchars($r['case_number']) . '</td>
+            <td>' . htmlspecialchars($r['doctor_name'] ?? '—') . '</td>
+            <td style="text-align:start;">' . htmlspecialchars($r['treatment_name']) . '</td>
+            <td>' . ($r['tooth_number'] ? (int)$r['tooth_number'] : '—') . '</td><td>' . (int)$r['quantity'] . '</td>
+            <td class="v-rev">' . number_format((float)$r['final_price']) . '</td></tr>';
+    }
+    $html .= '<tr class="totals-row"><td colspan="8">کۆی نرخی ئیشەکان</td><td class="v-rev">' . number_format($workSum) . '</td></tr></tbody></table>';
+}
 
 $html .= '<div class="footer-note">ئەم ڕاپۆرتە بە شێوەی ئۆتۆماتیکی لە سیستەمی '. APP_NAME .' دروستکراوە</div>';
 

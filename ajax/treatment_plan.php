@@ -12,7 +12,8 @@
  *
  * On top of the keys, a doctor only ever touches a plan he examined or was
  * sent to treat, edits only what he examined, and books only as the treating
- * doctor himself — no doctor books on another doctor's behalf.
+ * doctor himself — no doctor books on another doctor's behalf. The ✓ «ئیشی
+ * تەواوبوو» (set_items_done) is a doctor's or an admin's, as on the case page.
  *
  * Nothing here touches an invoice, a payment or a total. The single action that
  * reaches the money model is `transfer`, and it does so only through
@@ -399,6 +400,32 @@ if ($action === 'remove_item') {
         tp_fail($res['message'] ?? 'هەڵە');
     }
     tp_ok(['plan' => $plans->getById($planId), 'items' => $plans->getItems($planId)]);
+}
+
+if ($action === 'set_items_done') {
+    // ئیشی تەواوبوو — not a change to the plan's content, so it asks neither for
+    // the examiner nor for an open plan: the doctor who treats marks it too.
+    tp_require('treatment_plan.view');
+    if (!$auth->isAdmin() && !$auth->isDoctor()) {
+        tp_fail('تەنها دکتۆر و ئەدمین دەتوانن ئیش بە تەواوبوو نیشان بکەن', 403);
+    }
+    $planId = (int)($_POST['plan_id'] ?? 0);
+    $plan = tp_plan_or_fail($plans, $planId);
+    $itemIds = array_map('intval', array_filter((array)($_POST['item_ids'] ?? []), 'is_scalar'));
+    // Moved work is marked on its case, and that is the treating doctor's own.
+    $scope = tp_scope_doctor();
+    if ($scope !== null && TreatmentPlan::treatingDoctorId($plan) !== $scope) {
+        foreach ($plans->getItems($planId) as $it) {
+            if ($it['status'] === 'transferred' && in_array((int)$it['id'], $itemIds, true)) {
+                tp_fail('ئەم ئیشە لە کەیسی دکتۆری چارەسەرکەرە — تەنها ئەو نیشانی دەکات', 403);
+            }
+        }
+    }
+    $res = $plans->setItemsDone($planId, $itemIds, ($_POST['done'] ?? '') === '1', $userId);
+    if (empty($res['success'])) {
+        tp_fail($res['message'] ?? 'هەڵە');
+    }
+    tp_ok(['changed' => $res['changed'], 'items' => $plans->getItems($planId)]);
 }
 
 if ($action === 'cancel_plan') {

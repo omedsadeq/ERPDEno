@@ -52,6 +52,10 @@ $isAccountant = $auth->isAccountant();
 $isDoctor = $auth->isDoctor();
 $canEditApprovedTreatments = ($isAdmin || $isAccountant) && Settings::allowEditApprovedInvoice();
 $canDeleteInvoices = $isAdmin;
+// ئیشی تەواوبوو: the ✓ on done work is the doctor's word (the page already
+// turns away a doctor whose case this is not) or an admin's. It touches no
+// money, so neither a sent receipt nor a closed case stops it.
+$canMarkWorkDone = $isAdmin || $isDoctor;
 // Who books money without waiting for approval. A doctor writing وەرگیراو on
 // their own draft files a REQUEST instead — see the set_invoice_paid handler.
 $canReceiveMoney = $isAdmin || $isAccountant;
@@ -195,6 +199,9 @@ function build_service_treatment_rows(array $caseTreatments) {
             'final_price' => (float)($ct['final_price'] ?? 0),
             'category' => $ct['category'] ?? 'other',
             'icon' => $ct['icon'] ?? null,     // the type's own icon: the chart shows the same one
+            'status' => $ct['status'] ?? 'pending',
+            'done_at' => $ct['done_at'] ?? null,     // ئیشی تەواوبوو (assets/js/work-done.js)
+            'done_by_name' => $ct['done_by_name'] ?? null,
         ];
     }, array_filter($caseTreatments, function ($ct) {
         return empty($ct['tooth_number']);
@@ -760,7 +767,7 @@ function case_view_ajax_success($caseManager, $caseId, $extra = []) {
  * Returns ['html' => ..., 'invoice' => row] or null when the invoice is gone.
  */
 function render_invoice_pane($caseId, $invoiceId, $case, $allTreatments) {
-    global $dentalChart, $palmerNumbers, $toothTreatments, $isAdmin, $isDoctor, $caseInvoice, $canReceiveMoney, $pendingOrRejectedPlan, $canDeleteInvoices, $canEditApprovedTreatments, $invoiceDoctors, $doctorCanEditSent;
+    global $canMarkWorkDone, $dentalChart, $palmerNumbers, $toothTreatments, $isAdmin, $isDoctor, $caseInvoice, $canReceiveMoney, $pendingOrRejectedPlan, $canDeleteInvoices, $canEditApprovedTreatments, $invoiceDoctors, $doctorCanEditSent;
 
     $tab = $caseInvoice->getById($invoiceId);
     if (!$tab || (int)$tab['case_id'] !== (int)$caseId) {
@@ -1002,6 +1009,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         $result = (new InvoiceCorrection())->save($caseId, $invoiceId, (int)$currentUser['id'], $correction);
         if (empty($result['success'])) case_view_fail($caseId, $result['message']);
         case_view_ajax_success($caseManager, $caseId, ['invoice_id'=>$invoiceId, 'message'=>'گۆڕانکارییەکان پاشەکەوت کران']);
+    }
+
+    if ($action === 'set_treatment_done') {
+        // ئیشی تەواوبوو. Before the closed-case and sent-receipt lines below on
+        // purpose: they protect the money, and this is only the ✓. The answer
+        // carries no receipt HTML — the page repaints its marks from the rows
+        // (assets/js/work-done.js), so nothing half-typed on it is lost.
+        if (!$canMarkWorkDone) {
+            case_view_fail($caseId, 'تەنها دکتۆر و ئەدمین دەتوانن ئیش بە تەواوبوو نیشان بکەن');
+        }
+        $doneIds = $_POST['treatment_ids'] ?? [];
+        $result = $caseManager->setTreatmentsDone(
+            $caseId, is_array($doneIds) ? $doneIds : [], ($_POST['done'] ?? '') === '1', (int)$currentUser['id']
+        );
+        if (empty($result['success'])) {
+            case_view_fail($caseId, $result['message'] ?? '');
+        }
+        $freshTreatments = $caseManager->getTreatments($caseId);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode([
+            'success' => true,
+            'changed' => $result['changed'],
+            'revision' => case_view_live_revision($caseId, $freshTreatments, $accountingLedger->getSummary($caseId), $caseManager->getById($caseId)),
+            'tooth_map' => build_tooth_treatment_map($freshTreatments),
+            'service_treatments' => build_service_treatment_rows($freshTreatments),
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
     }
 
     // Closed cases allow reopening and explicit admin invoice removal only.
@@ -2330,6 +2364,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         $db->beginTransaction();
         $failMessage = '';
         $ok = true;
+        // The new rows keep the ✓ of the work they replace.
+        $oldDone = $db->fetchAll(
+            "SELECT tooth_number, done_at, done_by FROM case_treatments WHERE case_id = :cid AND id IN ({$idList})",
+            ['cid' => $caseId]
+        );
 
         foreach ($cleanOldIds as $tid) {
             $result = $caseManager->deleteTreatment($caseId, intval($tid));
@@ -2356,7 +2395,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 ]];
             }
             foreach ($createRows as $createRow) {
-                $data = array_merge($treatmentData, $createRow);
+                $data = array_merge($treatmentData, $createRow, CaseManager::carriedDone($oldDone, $createRow['tooth_number']));
                 $result = $caseManager->addTreatment($caseId, $data);
                 if ($result['success']) {
                     $createCount++;
@@ -5029,6 +5068,8 @@ body.has-bulk-bar .page-content { padding-bottom: 76px; }
                         <div class="arch-occ-legend" id="archOccLegend"></div>
                     </div>
                     <?php endif; ?>
+                    <?php // ئیشی تەواوبوو: how much of the case's work is done; hidden until a first ✓ (assets/js/work-done.js) ?>
+                    <div class="wd-progress" id="workDoneProgress" role="status" hidden></div>
                     <!-- The tooth chart — in every case; an arch case has its arch panels above it -->
                     <div class="dental-chart-container smart-dental-chart" id="smartDentalChart">
                         <?php
@@ -9982,6 +10023,7 @@ function openDeleteInvoiceDialog(invoiceId, invoiceNumber) {
 
 <script src="<?= asset_url('assets/js/treatment-icons.js') ?>"></script>
 <script src="<?= asset_url('assets/js/tooth-art.js') ?>"></script>
+<script src="<?= asset_url('assets/js/work-done.js') ?>"></script>
 <script src="<?= asset_url('assets/js/tooth-sound.js') ?>"></script>
 <script>
 console.log('=== SCRIPT STARTING ===');
@@ -9989,6 +10031,7 @@ console.log('=== SCRIPT STARTING ===');
 // CSRF Token - properly encoded to prevent syntax errors
 const CSRF_TOKEN = <?= json_encode($_SESSION['csrf_token'] ?? '', JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
 console.log('CSRF token loaded');
+const CAN_MARK_WORK_DONE = <?= $canMarkWorkDone ? 'true' : 'false' ?>;   // ئیشی تەواوبوو (assets/js/work-done.js)
 
 // Tooth names and Palmer notation data - using safe JSON encoding
 const toothNames = <?= json_encode($toothNames, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
@@ -10165,7 +10208,8 @@ function renderServiceWork() {
     (serviceTreatmentRows || []).forEach(function (row) {
         const arch = ['upper', 'lower'].includes(row.arch_type) ? row.arch_type : 'none';
         const key = arch + '|' + row.treatment_name + '|' + row.unit_price;
-        if (!grouped[key]) grouped[key] = { arch: arch, name: row.treatment_name, qty: 0, total: 0 };
+        if (!grouped[key]) grouped[key] = { arch: arch, name: row.treatment_name, qty: 0, total: 0, rows: [] };
+        grouped[key].rows.push(row);
         grouped[key].qty += Number(row.quantity) || 0;
         grouped[key].total += Number(row.final_price) || 0;
     });
@@ -10182,7 +10226,7 @@ function renderServiceWork() {
         return `<section class="chart-service-lane ${lane[3]}">
             <div class="chart-service-title"><i class="fas ${lane[2]}"></i>${lane[1]}</div>
             <div class="chart-service-list">${items.map(item => `<span class="chart-service-card">
-                <strong>${escapeHtml(item.name)}</strong><span class="qty">× ${numberFormat(item.qty)}</span><span class="price">${numberFormat(item.total)}</span>
+                <strong>${escapeHtml(item.name)}</strong><span class="qty">× ${numberFormat(item.qty)}</span><span class="price">${numberFormat(item.total)}</span>${workDoneMark(item.rows)}
             </span>`).join('')}</div>
         </section>`;
     }).join('');
@@ -10210,6 +10254,7 @@ function renderSmartChart() {
     renderArchCharts();
     renderServiceWork();
     renderArchWork(archWork);
+    WorkDone.paint();       // the ✓ on the receipt's rows, the progress line and an open tooth card
 }
 
 function legendSample(kind, color) {
@@ -11149,8 +11194,10 @@ async function refreshLiveCase(force) {
     const dirtyQuickRow = Array.from(document.querySelectorAll('.rt-add-row')).some(row =>
         Array.from(row.querySelectorAll('.rt-combo-id, .rt-tooth-in')).some(input => String(input.value || '').trim() !== '')
     );
-    if (focusedQuickRow || dirtyQuickRow || document.querySelector('.dialog-overlay.open, form[data-busy="1"]')) return;
+    // .tw-pop: a tooth's card is up — swapping the receipt under it moves the page and closes it
+    if (focusedQuickRow || dirtyQuickRow || document.querySelector('.dialog-overlay.open, form[data-busy="1"], .tw-pop')) return;
     liveSnapshotBusy = true;
+    const revisionAsked = currentLiveRevision;
     try {
         const u = new URL(window.location.href);
         u.searchParams.set('ajax', 'case_snapshot');
@@ -11161,6 +11208,9 @@ async function refreshLiveCase(force) {
             cache: 'no-store'
         });
         const data = await response.json();
+        // This page changed something while the answer was on its way: the answer
+        // is older than what is on screen. The next round brings a fresh one.
+        if (currentLiveRevision !== revisionAsked || document.querySelector('.tw-pop')) return;
         if (!window.invoiceCorrectionOpen && data.success && data.revision
             && (data.revision !== currentLiveRevision || requestedInvoiceId !== lastLiveInvoiceId)) {
             applyCaseSnapshot(data);
@@ -11648,7 +11698,7 @@ window.showToothHistory = function(num) {
             html += `
                 <div class="treatment-history-item ${category}">
                     ${delBtn}
-                    <div class="treatment-name">${escapeHtml(t.treatment_name)}
+                    <div class="treatment-name">${escapeHtml(t.treatment_name)} ${workDoneMark([t])}
                         <span style="font-weight: 400; font-size: 10px; color: var(--text-secondary);">(${CATEGORY_LABELS[category] || 'چارەسەر'})</span>
                     </div>
                     <div class="treatment-meta">
@@ -11765,7 +11815,8 @@ function initChartSelection() {
         snapshot: () => bulkSelected.slice(),
         undo: before => { sweep = null; bulkSelected = before; renderBulkSelection(); },
         list: num => (toothTreatmentMap[num] && toothTreatmentMap[num].treatments) || [],
-        more: num => showToothHistory(num)
+        more: num => showToothHistory(num),
+        done: CAN_MARK_WORK_DONE ? (id, on) => WorkDone.toggle([id], on) : null
     });
 
     // Capture phase so this beats the tooth's inline onclick="showToothDetail(...)"
@@ -14081,6 +14132,7 @@ function cancelEditTreatment() {
     editingRow = null;
     editingTreatmentData = null;
     originalRowContent = null;
+    WorkDone.paint();       // the row came back as it was before the edit; a ✓ may have changed since
     removeEditKeyboardShortcuts();
 }
 

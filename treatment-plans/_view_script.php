@@ -11,6 +11,11 @@ const PLAN_ID = <?= (int)$planId ?>;
 const PATIENT_ID = <?= (int)$plan['patient_id'] ?>;
 const CAN_WRITE = <?= $canWrite ? 'true' : 'false' ?>;
 const CAN_TRANSFER = <?= $canTransfer ? 'true' : 'false' ?>;
+// ئیشی تەواوبوو (assets/js/work-done.js): the doctor's or an admin's ✓; work already
+// moved is marked on its case, so only by who works on that case.
+const CAN_MARK_WORK_DONE = <?= $canMarkWorkDone ? 'true' : 'false' ?>;
+const CAN_MARK_MOVED_WORK = <?= $canMarkMovedWork ? 'true' : 'false' ?>;
+const canMarkItem = it => CAN_MARK_WORK_DONE && planData.status !== 'cancelled' && (it.status !== 'transferred' || CAN_MARK_MOVED_WORK);
 let planData = <?= json_encode($plan, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
 let planItems = <?= json_encode($items, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
 <?php $favoriteTreatmentIds = $treatmentManager->favoriteIds((int)($_SESSION['user_id'] ?? 0)); ?>
@@ -58,11 +63,25 @@ function rebuildFeeds() {
                 id: it.id, treatment_name: it.treatment_name,
                 arch_type: ['upper', 'lower'].includes(it.arch_type) ? it.arch_type : 'none',
                 quantity: Number(it.quantity) || 1, unit_price: Number(it.unit_price) || 0,
-                final_price: Number(it.final_price) || 0, category: it.category || 'other', icon: it.icon || null
+                final_price: Number(it.final_price) || 0, category: it.category || 'other', icon: it.icon || null,
+                status: it.status, done_at: it.done_at || null, done_by_name: it.done_by_name || null
             });
         }
     });
 }
+
+WorkDone.use({
+    send: (ids, on) => post('set_items_done', { plan_id: PLAN_ID, item_ids: ids, done: on ? 1 : 0 }),
+    apply: res => {
+        // a ✓ moves no row: the table is drawn anew only if something else changed meanwhile
+        const shape = list => list.map(i => [i.id, i.status, i.treatment_name, i.quantity, i.final_price].join(':')).join('|');
+        const same = shape(planItems) === shape(res.items);
+        planItems = res.items;
+        if (!same) { renderAll(); return; }
+        rebuildFeeds();
+        renderSmartChart();
+    }
+});
 
 function applyResponse(res) {
     if (res.plan) planData = res.plan;
@@ -163,6 +182,13 @@ function teethCell(g) {
         <span class="tc-lr">${q('LR')}</span><span class="tc-ll">${q('LL')}</span></div>`;
 }
 
+/** The ✓ of a row; WorkDone.paint() writes what it says. Who may not mark only sees a mark that is there. */
+function workDonePill(g) {
+    const ids = g.items.map(i => Number(i.id)).join(',');
+    if (g.items.every(canMarkItem)) return `<button type="button" class="wd-pill" data-work-done="${ids}" onclick="WorkDone.pill(this)"><i class="fas fa-check"></i><span class="wd-label"></span></button>`;
+    return workDoneCount(g.items).n ? `<span class="wd-pill is-static" data-work-done="${ids}"><i class="fas fa-check"></i><span class="wd-label"></span></span>` : '';
+}
+
 function groupRow(g, no, editable) {
     const transferred = g.status === 'transferred';
     const many = g.items.length > 1;
@@ -171,7 +197,7 @@ function groupRow(g, no, editable) {
     const surfaces = [...g.surfaces];
     const caseLinks = Object.keys(g.cases).map(id =>
         `<a href="<?= APP_URL ?>/cases/view.php?id=${id}" class="tp-case-link"><i class="fas fa-arrow-left"></i> ${escapeHtml(g.cases[id])}</a>`).join('');
-    const desc = `${escapeHtml(g.name)}
+    const desc = `<div class="rt-desc-line"><span>${escapeHtml(g.name)}</span>${workDonePill(g)}</div>
         ${surfaces.length ? `<div class="treatment-surface-tags">${surfaces.map(s => `<span class="treatment-surface-tag">${SURFACE_LABELS[s] || s}</span>`).join('')}</div>` : ''}
         ${transferred ? `<div class="tp-line-state"><span class="tp-item-state transferred">گوازراوە</span>${caseLinks}</div>` : ''}`;
     let act = '';
@@ -279,6 +305,7 @@ function renderItemsTable() {
         <th class="rt-c-total">نرخی کۆ<span class="en">Total Price</span></th><th class="rt-c-act">کردارەکان</th>
     </tr></thead><tbody>${body}</tbody></table></div>`;
     if (editable) pvAddBind(keep);
+    WorkDone.paint();
 }
 
 /** A share of `amount` for each of `totals`, in proportion; the last takes the rounding. */
@@ -659,7 +686,7 @@ window.showToothDetail = function (num) {
                 ? `<button type="button" class="treatment-del-btn" onclick="pvRemoveItem(${t.id})" title="سڕینەوە"><i class="fas fa-trash"></i></button>
                    <button type="button" class="treatment-edit-btn" onclick="closeToothDetail(); pvEditItem(${t.id})" title="دەستکاری"><i class="fas fa-edit"></i></button>` : '';
             return `<div class="treatment-history-item ${cat}">${btns}
-                <div class="treatment-name">${escapeHtml(t.treatment_name)} <span style="font-weight:400;font-size:10px;color:var(--text-secondary);">(${CATEGORY_LABELS[cat] || 'چارەسەر'})</span></div>
+                <div class="treatment-name">${escapeHtml(t.treatment_name)} ${workDoneMark([t])} <span style="font-weight:400;font-size:10px;color:var(--text-secondary);">(${CATEGORY_LABELS[cat] || 'چارەسەر'})</span></div>
                 <div class="treatment-meta">
                     <span class="treatment-price"><i class="fas fa-money-bill"></i> ${numberFormat(t.final_price)}</span>
                     ${t.quantity > 1 ? `<span><i class="fas fa-times"></i> ${t.quantity}</span>` : ''}
@@ -1185,7 +1212,9 @@ document.addEventListener('DOMContentLoaded', function () {
         snapshot: () => bulkSelected.slice(),
         undo: before => { sweep = null; bulkSelected = before; renderBulkSelection(); },
         list: num => (toothTreatmentMap[num] && toothTreatmentMap[num].treatments) || [],
-        more: num => showToothDetail(num)
+        more: num => showToothDetail(num),
+        done: CAN_MARK_WORK_DONE ? (id, on) => WorkDone.toggle([id], on) : null,
+        canDone: canMarkItem
     });
 
     // Capture phase, so this beats the tooth's own onclick="showToothDetail(...)"

@@ -395,16 +395,91 @@ class CaseManager {
         $sql = "SELECT ct.*, t.treatment_name as default_name, t.category, t.icon,
                 COALESCE(t.requires_tooth_number, 1) AS requires_tooth_number,
                 u.full_name as performed_by_name,
+                du.full_name AS done_by_name,
                 ci.status AS invoice_status
                 FROM case_treatments ct
                 LEFT JOIN treatments t ON ct.treatment_id = t.id
                 LEFT JOIN users u ON ct.performed_by = u.id
+                LEFT JOIN users du ON ct.done_by = du.id
                 LEFT JOIN case_invoices ci ON ci.id = ct.invoice_id
                 WHERE ct.case_id = :case_id
                 -- The clinical table reads top-to-bottom as work was added.
                 -- New rows must append at the end, never jump to row one.
                 ORDER BY ct.created_at ASC, ct.id ASC";
         return $this->db->fetchAll($sql, ['case_id' => $caseId]);
+    }
+
+    /**
+     * A work row's state for the reports: «completed» is the doctor's ✓ below
+     * (case_treatments.status itself never leaves «pending»). Alias: ct.
+     */
+    public const WORK_STATUS_SQL = "(CASE WHEN ct.status = 'pending' AND ct.done_at IS NOT NULL THEN 'completed' ELSE ct.status END)";
+
+    /**
+     * ئیشی تەواوبوو — put the ✓ on this work, or take it off. It says the work
+     * is done, not that it is paid: no total, receipt or payment is touched, so
+     * it is free on a receipt the accountant already has and on a closed case.
+     * Rows already in the asked state keep who marked them and when.
+     */
+    public function setTreatmentsDone($caseId, array $treatmentIds, bool $done, $userId) {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $treatmentIds))));
+        if (!$ids) {
+            return ['success' => false, 'message' => 'هیچ ئیشێک هەڵنەبژێردراوە'];
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        try {
+            $this->db->beginTransaction();
+            $rows = $this->db->fetchAll(
+                "SELECT id, done_at, done_by FROM case_treatments
+                 WHERE case_id = ? AND id IN ({$marks}) AND status <> 'cancelled' FOR UPDATE",
+                array_merge([(int)$caseId], $ids)
+            );
+            if (count($rows) !== count($ids)) {
+                // The row was deleted, or rebuilt by an edit, since the page was drawn.
+                $this->db->rollback();
+                return ['success' => false, 'message' => 'ئیشەکە نەدۆزرایەوە — پەڕەکە نوێ بکەرەوە'];
+            }
+            $new = $done
+                ? ['done_at' => date('Y-m-d H:i:s'), 'done_by' => (int)$userId]
+                : ['done_at' => null, 'done_by' => null];
+            $changed = 0;
+            foreach ($rows as $row) {
+                if (($row['done_at'] !== null) === $done) {
+                    continue;
+                }
+                $this->db->update('case_treatments', $new, 'id = :id', ['id' => (int)$row['id']]);
+                AuditLog::log(
+                    $done ? 'case_treatment_done' : 'case_treatment_undone', 'case_treatments', (int)$row['id'],
+                    ['done_at' => $row['done_at'], 'done_by' => $row['done_by']], $new
+                );
+                $changed++;
+            }
+            $this->db->commit();
+            return ['success' => true, 'changed' => $changed];
+        } catch (Exception $e) {
+            $this->db->rollback();
+            return ['success' => false, 'message' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Editing a grouped row deletes its rows and writes new ones. The ✓ each new
+     * row starts with: its own tooth's, and for work without teeth (before or
+     * after the edit) the group's, when all of it was done.
+     *
+     * @param array    $oldRows the rows being replaced (tooth_number, done_at, done_by)
+     * @param int|null $tooth   the new row's tooth
+     */
+    public static function carriedDone(array $oldRows, $tooth): array {
+        $hadTeeth = (bool)array_filter(array_column($oldRows, 'tooth_number'));
+        $from = $hadTeeth && $tooth
+            ? array_values(array_filter($oldRows, fn($r) => (int)$r['tooth_number'] === (int)$tooth))
+            : array_values($oldRows);
+        if (!$from || in_array(null, array_column($from, 'done_at'), true)) {
+            return ['done_at' => null, 'done_by' => null];
+        }
+        $last = array_reduce($from, fn($c, $r) => $c === null || $r['done_at'] > $c['done_at'] ? $r : $c);
+        return ['done_at' => $last['done_at'], 'done_by' => $last['done_by']];
     }
 
     /**

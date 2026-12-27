@@ -26,6 +26,8 @@
  *   $planEligibility (optional) [invoice_id => CaseInvoice::installmentEligibility()]
  *   $activeInvoiceId which pane starts visible (ignored when $paneAlwaysVisible)
  *   $canDeleteInvoices optional admin deletion control on cases/view.php
+ *   $canMarkWorkDone (optional) the ✓ «ئەم ئیشە تەواو بوو» is a button; without
+ *                    it a row already marked only says so
  */
 
 $tid      = (int)$tab['id'];
@@ -54,6 +56,7 @@ $quadKeys = ['UR' => 'upper_right', 'UL' => 'upper_left', 'LR' => 'lower_right',
 // intentionally stays outside the tooth quadrants: it is one billable job,
 // not a hidden list of synthetic teeth.
 $groups = [];
+$groupDone = [];   // ئیشی تەواوبوو per group: how many of its rows, and the latest ✓
 foreach ($rows as $ct) {
     if (($ct['status'] ?? '') === 'cancelled') continue;
     $archType = in_array(($ct['arch_type'] ?? 'none'), ['upper', 'lower'], true)
@@ -74,6 +77,13 @@ foreach ($rows as $ct) {
             'upper_left_fdi' => [], 'upper_right_fdi' => [], 'lower_left_fdi' => [], 'lower_right_fdi' => [],
             'total_quantity' => 0, 'total_price' => 0, 'discount' => 0, 'treatment_ids' => [],
         ];
+        $groupDone[$key] = ['n' => 0, 'last' => null];
+    }
+    if (!empty($ct['done_at'])) {
+        $groupDone[$key]['n']++;
+        if ($groupDone[$key]['last'] === null || $ct['done_at'] > $groupDone[$key]['last']['done_at']) {
+            $groupDone[$key]['last'] = ['done_at' => $ct['done_at'], 'by' => $ct['done_by_name'] ?? ''];
+        }
     }
     if ($requiresTooth && $ct['tooth_number']) {
         $q = $dentalChart->getQuadrant($ct['tooth_number']);
@@ -259,10 +269,35 @@ $paneHidden = !empty($paneAlwaysVisible) ? false : ($tid !== $activeInvoiceId);
                 </tr>
             </thead>
             <tbody>
-                <?php $rn = 1; foreach ($groups as $gt): ?>
+                <?php $rn = 1; foreach ($groups as $groupKey => $gt): ?>
                 <tr data-treatment-group="<?= htmlspecialchars($gt['group_uid']) ?>">
                     <td class="rt-c-no"><?= $rn++ ?></td>
-                    <td class="rt-c-desc"><?= htmlspecialchars($gt['treatment_name']) ?></td>
+                    <?php
+                    // ئیشی تەواوبوو — apart from the money, so it does not ask whether
+                    // the receipt is a draft. assets/js/work-done.js repaints the pill.
+                    $wdOf = count($gt['treatment_ids']);
+                    $wdN = $groupDone[$groupKey]['n'];
+                    $wdAll = $wdN === $wdOf;
+                    $wdLast = $groupDone[$groupKey]['last'];
+                    $wdCan = !empty($canMarkWorkDone);
+                    $wdTitle = $wdLast
+                        ? 'تەواو بوو — ' . str_replace('-', '/', substr($wdLast['done_at'], 0, 10)) . ($wdLast['by'] ? ' · ' . $wdLast['by'] : '')
+                        : 'ئەم ئیشە تەواو بوو';
+                    ?>
+                    <td class="rt-c-desc">
+                        <?php if ($wdCan || $wdN): ?>
+                        <div class="rt-desc-line">
+                            <span><?= htmlspecialchars($gt['treatment_name']) ?></span>
+                            <<?= $wdCan ? 'button type="button" onclick="WorkDone.pill(this)" aria-pressed="' . ($wdAll ? 'true' : ($wdN ? 'mixed' : 'false')) . '" data-work-done="' . implode(',', array_map('intval', $gt['treatment_ids'])) . '"' : 'span' ?>
+
+                                class="wd-pill<?= $wdAll ? ' is-done' : ($wdN ? ' is-part' : '') ?><?= $wdCan ? '' : ' is-static' ?>"
+                                title="<?= htmlspecialchars($wdTitle) ?>"><i class="fas fa-check"></i><span class="wd-label"><?= $wdAll ? 'تەواو بوو' : ($wdN ? "<bdi>{$wdN}/{$wdOf}</bdi> تەواو" : 'تەواو بوو؟') ?></span></<?= $wdCan ? 'button' : 'span' ?>>
+                        </div>
+                        <?php else: ?>
+                        <?= htmlspecialchars($gt['treatment_name']) ?>
+
+                        <?php endif; ?>
+                    </td>
                     <td class="rt-c-teeth">
                         <?php if ($gt['arch_type'] === 'upper'): ?>
                         <span class="rt-location-badge is-upper"><i class="fas fa-teeth-open"></i> ماکزیلا / سەرەوە</span>

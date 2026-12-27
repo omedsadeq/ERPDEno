@@ -1,6 +1,7 @@
 <?php if (!isset($plan)) { exit; } ?>
 <?php // the tooth shapes and toothSVG(), the hover notes and the treatment icons, shared with cases/view.php ?>
 <script src="<?= asset_url('assets/js/tooth-art.js') ?>"></script>
+<script src="<?= asset_url('assets/js/work-done.js') ?>"></script>
 <script src="<?= asset_url('assets/js/tooth-sound.js') ?>"></script>
 <script src="<?= asset_url('assets/js/treatment-icons.js') ?>"></script>
 <script>
@@ -168,6 +169,7 @@ function renderSmartChart() {
     renderArchCharts();
     renderServiceWork();
     renderArchWork(archWork);
+    WorkDone.paint();       // the ✓ on the table's rows, the progress line and an open tooth card
 }
 
 // ── Adult / child panes ─────────────────────────────────────────────

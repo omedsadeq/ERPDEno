@@ -289,7 +289,8 @@ function archWorkPlan(rows) {
         const [kind, icon] = kindOf(row);
         const jaw = plan[row.arch_type];
         let chip = jaw.find(c => c.name === row.treatment_name);
-        if (!chip) { chip = { name: row.treatment_name, kind: kind, icon: icon, count: 0, total: 0 }; jaw.push(chip); }
+        if (!chip) { chip = { name: row.treatment_name, kind: kind, icon: icon, count: 0, total: 0, rows: [] }; jaw.push(chip); }
+        chip.rows.push(row);
         chip.count += Number(row.quantity) || 1;
         chip.total += Number(row.final_price) || 0;
         if (kind === 'ortho') plan.braces[row.arch_type] = true;
@@ -326,7 +327,7 @@ function renderArchWork(plan) {
         row.innerHTML = `<span class="jaw-arch-label"><i class="fas ${arrow}"></i> ئەرکی ${label}</span>` + chips.map(c =>
             `<span class="jaw-arch-chip is-${c.kind}" title="${esc(c.name)} — ${fmt(c.total)}">`
             + `<span class="jaw-arch-ico">${window.TreatmentIcons ? TreatmentIcons.svg(c.icon || 'other') : ''}</span>${esc(c.name)}`
-            + (c.count > 1 ? `<b>×${c.count}</b>` : '') + `</span>`).join('');
+            + (c.count > 1 ? `<b>×${c.count}</b>` : '') + workDoneMark(c.rows) + `</span>`).join('');
         if (jaw === 'upper') section.insertBefore(row, section.firstChild); else section.appendChild(row);
     });
 }
@@ -383,7 +384,46 @@ function chartStateOf(t) {
     }
     return t.status === 'transferred' ? 'transferred' : 'planned';
 }
+
+// ── ئیشی تەواوبوو ───────────────────────────────────────────────────
+// A row's done_at: the doctor's own ✓ that this work is done (set on the case or
+// the plan, assets/js/work-done.js). It is not the state dot, which follows the money.
+// Where nothing is marked nothing is shown: old work is not «unfinished».
+function workDoneCount(list) {
+    const live = (list || []).filter(t => t.status !== 'cancelled');
+    return { n: live.filter(t => t.done_at).length, of: live.length };
+}
+/** The small mark beside a chip: ✓ when all its rows are done, «1/2» when some are. */
+function workDoneMark(list) {
+    const d = workDoneCount(list);
+    if (!d.n) return '';
+    return d.n === d.of
+        ? '<span class="wd-mark" title="تەواو بووە"><i class="fas fa-check"></i></span>'
+        : `<span class="wd-mark is-part" title="${d.n} لە ${d.of} تەواو بووە"><bdi>${d.n}/${d.of}</bdi></span>`;
+}
+/** Whether anything on this chart is marked yet — only then does unmarked work say so. */
+function workDoneStarted() {
+    return (typeof serviceTreatmentRows !== 'undefined' && (serviceTreatmentRows || []).some(t => t.done_at))
+        || Object.values((typeof toothTreatmentMap !== 'undefined' && toothTreatmentMap) || {}).some(d => (d.treatments || []).some(t => t.done_at));
+}
+/**
+ * The tooth's own mark, over its number and outside its tint: ✓ once all its
+ * work is done, «1/2» on the way there, and an empty ring for work still to do
+ * — the ring only on a chart where marking has begun.
+ */
+function paintToothDone(el, list, started) {
+    let mark = el.querySelector('.tooth-done');
+    const d = workDoneCount(list), all = d.n > 0 && d.n === d.of;
+    el.classList.toggle('is-work-done', all);
+    if (!d.of || (!d.n && !started)) { if (mark) mark.remove(); return; }
+    if (!mark) { mark = document.createElement('span'); el.appendChild(mark); }
+    mark.className = 'tooth-done' + (all ? '' : d.n ? ' is-part' : ' is-todo');
+    mark.title = all ? 'ئیشی ئەم ددانە تەواو بووە' : d.n ? `${d.n} لە ${d.of} ئیش تەواو بووە` : 'ئیشی ئەم ددانە هێشتا تەواو نەبووە';
+    mark.innerHTML = all ? '<i class="fas fa-check"></i>' : d.n ? `<bdi>${d.n}/${d.of}</bdi>` : '';
+}
+
 function paintToothWork(el, list) {
+    paintToothDone(el, list, workDoneStarted());
     let badge = el.querySelector('.treatment-count');
     let dot = el.querySelector('.tooth-state');
     if (!list || !list.length) {
@@ -419,7 +459,8 @@ function renderChartLegendIcons() {
     el.innerHTML = items.map(([key, color]) => `<div class="smart-chart-legend-item" style="--tw:${color}">`
         + `<span class="smart-chart-legend-icon is-ti">${TreatmentIcons.svg(key)}</span><span>${TreatmentIcons.label(key)}</span></div>`).join('')
         + '<div class="chart-legend-states">' + states.map(k =>
-            `<span><i style="background:${CHART_STATES[k][0]}"></i>${CHART_STATES[k][1]}</span>`).join('') + '</div>';
+            `<span><i style="background:${CHART_STATES[k][0]}"></i>${CHART_STATES[k][1]}</span>`).join('')
+        + '<span><span class="wd-mark"><i class="fas fa-check"></i></span>ئیشەکە تەواو بووە</span><span><span class="wd-mark is-part"><bdi>1/2</bdi></span>بەشێکی تەواو بووە</span><span><span class="wd-mark is-todo"></span>تەواو نەبووە</span></div>';
     return true;
 }
 
@@ -428,19 +469,30 @@ function renderChartLegendIcons() {
 // card beside it — the tooth's work, each with its icon, price and day —
 // instead of picking it. initToothHold wires it on a chart; the page says how
 // to undo the pick the press began (o.undo) and what «هەمووی» opens (o.more).
+// With o.done(id, on) every row has its ✓ button (o.canDone(row) may leave some
+// out); without it a row already done only says so.
 function toothWorkPopover(anchor, fdi, list, o) {
     closeToothWorkPopover();
     o = o || {};
     const esc = t => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
     const fmt = n => new Intl.NumberFormat('en-US').format(Math.round(Number(n) || 0));
     const day = t => { const d = String(t.performed_date || t.created_at || '').slice(0, 10); return d ? d.replace(/-/g, '/') : ''; };
-    const rows = (list || []).map(t => {
+    const doneBtn = t => {
+        const on = !!t.done_at;
+        if (!o.done || t.status === 'cancelled' || (o.canDone && !o.canDone(t))) return on ? '<span class="tw-done is-on" title="تەواو بووە"><i class="fas fa-check"></i></span>' : '';
+        return `<button type="button" class="tw-done${on ? ' is-on' : ''}" data-tw-done="${parseInt(t.id, 10)}" aria-pressed="${on}"`
+            + ` aria-label="${esc(t.treatment_name)} تەواو بوو" title="${on ? 'لابردنی نیشانەی تەواوبوون' : 'ئەم ئیشە تەواو بوو'}"><i class="fas fa-check"></i></button>`;
+    };
+    const rowsHtml = list => (list || []).map(t => {
         const key = window.TreatmentIcons ? TreatmentIcons.keyFor({ name: t.treatment_name, category: t.category, icon: t.icon }) : '';
+        const by = t.done_at ? [String(t.done_at).slice(0, 10).replace(/-/g, '/'), t.done_by_name].filter(Boolean).map(esc).join(' · ') : '';
         return `<div class="tw-row" style="--tw:${chartTintOf(t)}">`
             + `<span class="tw-ico">${key ? TreatmentIcons.svg(key) : ''}</span>`
-            + `<span class="tw-name">${esc(t.treatment_name)}${t.tooth_surface ? `<small>${esc(String(t.tooth_surface).split(',').join('، '))}</small>` : ''}</span>`
-            + `<span class="tw-meta"><b>${fmt(t.final_price)}</b>${day(t) ? `<small>${day(t)}</small>` : ''}</span></div>`;
+            + `<span class="tw-name">${esc(t.treatment_name)}${t.tooth_surface ? `<small>${esc(String(t.tooth_surface).split(',').join('، '))}</small>` : ''}`
+            + (by ? `<small class="tw-done-by">تەواو بوو · ${by}</small>` : '') + `</span>`
+            + `<span class="tw-meta"><b>${fmt(t.final_price)}</b>${day(t) ? `<small>${day(t)}</small>` : ''}</span>${doneBtn(t)}</div>`;
     }).join('');
+    const rows = rowsHtml(list);
     const box = document.createElement('div');
     box.className = 'tw-pop' + (o.hover ? ' is-hover' : '');
     box.setAttribute('role', 'dialog');
@@ -449,6 +501,7 @@ function toothWorkPopover(anchor, fdi, list, o) {
         + `<button type="button" class="tw-x" aria-label="داخستن">&times;</button></div>`
         + (rows ? `<div class="tw-list">${rows}</div>` : '<div class="tw-empty">هیچ ئیشێک بۆ ئەم ددانە نییە</div>')
         + (o.more ? '<button type="button" class="tw-more"><i class="fas fa-list"></i> هەموو وردەکاری</button>' : '');
+    box.twAnchor = anchor;
     document.body.appendChild(box);
     // beside the tooth: below an upper one, above a lower one, kept on screen
     const r = anchor.getBoundingClientRect(), w = box.offsetWidth, h = box.offsetHeight;
@@ -461,6 +514,18 @@ function toothWorkPopover(anchor, fdi, list, o) {
     box.style.left = (left + window.scrollX) + 'px';
     box.querySelector('.tw-x').addEventListener('click', closeToothWorkPopover);
     if (o.more) box.querySelector('.tw-more').addEventListener('click', () => { closeToothWorkPopover(); o.more(fdi); });
+    if (o.done) box.addEventListener('click', e => {
+        const b = e.target.closest('[data-tw-done]');
+        if (b) o.done(parseInt(b.dataset.twDone, 10), b.getAttribute('aria-pressed') !== 'true');
+    });
+    // the chart was redrawn while the card is up: the same card, its rows anew
+    box.twRefresh = () => {
+        const holder = box.querySelector('.tw-list');
+        if (!holder || !o.reload) return;
+        const held = document.activeElement && box.contains(document.activeElement) ? document.activeElement.dataset.twDone : null;
+        holder.innerHTML = rowsHtml(o.reload());
+        if (held) { const b = holder.querySelector('[data-tw-done="' + held + '"]'); if (b) b.focus({ preventScroll: true }); }
+    };
     requestAnimationFrame(() => box.classList.add('is-on'));
     if (o.hover) {
         // shown by the mouse resting on the tooth: it goes when the mouse does,
@@ -470,12 +535,31 @@ function toothWorkPopover(anchor, fdi, list, o) {
         try { if (navigator.vibrate) navigator.vibrate(12); } catch (e) { /* not on this device */ }
     }
 }
+/**
+ * Redraw the page under an open card without losing the card: the chart's new
+ * height moves the page a little, which is not the user scrolling away.
+ */
+let twHeldUntil = 0;
+function holdToothWorkPopover(redraw) {
+    const gapOf = b => b.getBoundingClientRect().top - b.twAnchor.getBoundingClientRect().top;
+    const held = [...document.querySelectorAll('.tw-pop')].filter(b => b.twAnchor && b.twAnchor.isConnected).map(b => [b, gapOf(b)]);
+    if (held.length) twHeldUntil = Date.now() + 400;
+    redraw();
+    const put = () => held.forEach(([b, gap]) => {
+        if (b.isConnected && b.twAnchor.isConnected) b.style.top = (parseFloat(b.style.top) + gap - gapOf(b)) + 'px';
+    });
+    put();
+    requestAnimationFrame(() => requestAnimationFrame(put));
+}
+function refreshToothWorkPopover() {
+    document.querySelectorAll('.tw-pop').forEach(el => { if (el.twRefresh) el.twRefresh(); });
+}
 function closeToothWorkPopover() {
     document.querySelectorAll('.tw-pop').forEach(el => el.remove());
 }
 document.addEventListener('pointerdown', e => { if (!e.target.closest || !e.target.closest('.tw-pop')) closeToothWorkPopover(); }, true);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeToothWorkPopover(); });
-window.addEventListener('scroll', closeToothWorkPopover, { passive: true });
+window.addEventListener('scroll', () => { if (Date.now() > twHeldUntil) closeToothWorkPopover(); }, { passive: true });
 window.addEventListener('resize', closeToothWorkPopover);
 
 /**
@@ -497,7 +581,7 @@ function initToothHold(chart, o) {
             hold = null;
             heldAt = Date.now();
             if (o.undo) o.undo(before);
-            toothWorkPopover(toothEl, num, o.list(num), { more: o.more });
+            toothWorkPopover(toothEl, num, o.list(num), { more: o.more, done: o.done, canDone: o.canDone, reload: () => o.list(num) });
         }, 520) };
     }, true);
     const cancel = () => { if (hold) { clearTimeout(hold.t); hold = null; } };
@@ -534,7 +618,7 @@ function initToothHold(chart, o) {
         if (document.querySelector('.tw-pop:not(.is-hover)')) return;     // a held card stays until it is closed
         hoverT = setTimeout(() => {
             if (hoverEl !== toothEl) return;
-            toothWorkPopover(toothEl, num, list, { more: o.more, hover: true, onLeave: hoverLeave });
+            toothWorkPopover(toothEl, num, list, { more: o.more, done: o.done, canDone: o.canDone, reload: () => o.list(num), hover: true, onLeave: hoverLeave });
         }, hoverCardUp() ? 0 : 120);
     });
     chart.addEventListener('pointerout', function (e) {

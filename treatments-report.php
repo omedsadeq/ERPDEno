@@ -7,6 +7,7 @@
 require_once __DIR__ . '/config/config.php';
 require_once __DIR__ . '/classes/Database.php';
 require_once __DIR__ . '/classes/Auth.php';
+require_once __DIR__ . '/classes/CaseManager.php';
 
 $db   = Database::getInstance();
 $auth = new Auth();
@@ -72,13 +73,17 @@ $start = $rangeFrom . ' 00:00:00';
 $end   = $rangeTo   . ' 23:59:59';
 
 // Build WHERE once
-$where  = "ct.created_at BETWEEN :start AND :end";
+// «تەواو بووە» is dated by the day it was marked done, everything else by the day
+// the work was entered: this month's finished work is what was finished in it.
+$workStatus = CaseManager::WORK_STATUS_SQL;
+$dateCol = $status === 'completed' ? 'ct.done_at' : 'ct.created_at';
+$where  = "{$dateCol} BETWEEN :start AND :end";
 $params = ['start' => $start, 'end' => $end];
 if ($activeDoctor)    { $where .= " AND pf.doctor_id = :doc";      $params['doc']   = $activeDoctor; }
 if ($activePatient)   { $where .= " AND p.id = :pat";               $params['pat']   = $activePatient; }
 if ($activeTreatment) { $where .= " AND ct.treatment_id = :tid";    $params['tid']   = $activeTreatment; }
 if ($category !== 'all')   { $where .= " AND t.category = :cat";    $params['cat']   = $category; }
-if ($status !== 'all')     { $where .= " AND ct.status = :st";      $params['st']    = $status; }
+if ($status !== 'all')     { $where .= " AND {$workStatus} = :st";      $params['st']    = $status; }
 
 $joins = "
     FROM case_treatments ct
@@ -144,24 +149,25 @@ $byPatient = $db->fetchAll(
 
 // ── Status breakdown ──
 $byStatus = $db->fetchAll(
-    "SELECT ct.status, COUNT(*) cnt, COALESCE(SUM(ct.final_price),0) total_price
+    "SELECT {$workStatus} AS status, COUNT(*) cnt, COALESCE(SUM(ct.final_price),0) total_price
      $joins WHERE $where
-     GROUP BY ct.status", $params);
-$statusMap = ['pending'=>0,'approved'=>0,'completed'=>0,'cancelled'=>0];
-$statusRev = ['pending'=>0,'approved'=>0,'completed'=>0,'cancelled'=>0];
+     GROUP BY {$workStatus}", $params);
+$statusMap = ['completed'=>0,'pending'=>0,'approved'=>0,'cancelled'=>0];
+$statusRev = ['completed'=>0,'pending'=>0,'approved'=>0,'cancelled'=>0];
 foreach ($byStatus as $r) { $statusMap[$r['status']] = (int)$r['cnt']; $statusRev[$r['status']] = (float)$r['total_price']; }
 
 // ── Detail rows (limited) ──
 $detail = $db->fetchAll(
     "SELECT ct.id, ct.treatment_name, ct.tooth_number, ct.quantity, ct.unit_price,
-            ct.final_price, ct.discount, ct.status, ct.created_at,
+            ct.final_price, ct.discount, {$workStatus} AS status, ct.created_at, ct.done_at, du.full_name AS done_by_name,
             COALESCE(t.treatment_name, ct.treatment_name) AS norm_name,
             t.category,
             p.full_name AS patient_name, p.patient_code,
             u.full_name AS doctor_name,
             c.case_number
-     $joins WHERE $where
-     ORDER BY ct.created_at DESC LIMIT 500", $params);
+     $joins LEFT JOIN users du ON du.id = ct.done_by
+     WHERE $where
+     ORDER BY {$dateCol} DESC, ct.id DESC LIMIT 500", $params);
 
 // Lookups
 $doctors    = $db->fetchAll("SELECT id, full_name FROM users WHERE role='doctor' AND is_active=1 ORDER BY full_name");
@@ -187,7 +193,7 @@ $categoryColors = [
     'bridge'=>'#0891b2','implant'=>'#ea580c','orthodontic'=>'#be185d',
     'whitening'=>'#84cc16','cosmetic'=>'#e11d48','surgery'=>'#991b1b','other'=>'#64748b',
 ];
-$statusLabels = ['pending'=>'چاوەڕوان','approved'=>'پەسەند','completed'=>'تەواوبوو','cancelled'=>'هەڵوەشاوە'];
+$statusLabels = ['pending'=>'تەواو نەبووە (بێ ✓)','approved'=>'پەسەند','completed'=>'تەواو بووە','cancelled'=>'هەڵوەشاوە'];
 
 $pageTitle = 'ڕاپۆرتی چارەسەرەکان';
 $breadcrumb = [
@@ -294,7 +300,7 @@ html::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 5px; border:
 <div class="tr-header">
     <div>
         <h3><i class="fas fa-tooth"></i> ڕاپۆرتی شیکاری چارەسەرەکان</h3>
-        <div class="sub"><?= htmlspecialchars($rangeLabel) ?> — <?= htmlspecialchars($rangeFrom) ?><?= $rangeFrom !== $rangeTo ? ' بۆ ' . htmlspecialchars($rangeTo) : '' ?></div>
+        <div class="sub"><?= htmlspecialchars($rangeLabel) ?> — <?= htmlspecialchars($rangeFrom) ?><?= $rangeFrom !== $rangeTo ? ' بۆ ' . htmlspecialchars($rangeTo) : '' ?><?= $status === 'completed' ? ' — بەپێی ڕۆژی تەواوبوونی ئیشەکە' : '' ?></div>
     </div>
     <div style="display:flex; gap:6px; flex-wrap:wrap;">
         <a href="<?= htmlspecialchars($pdfUrl) ?>" target="_blank" class="btn" style="background:#c62828;border-color:#c62828;color:#fff;">
@@ -316,6 +322,8 @@ $chips = [
 ];
 ?>
 <form method="GET" action="" class="tr-filter" id="trFilterForm">
+    <?php // Before the chips: a pressed chip's own mode comes later in the address, and the last one counts. ?>
+    <input type="hidden" name="mode" value="range" id="modeRange">
     <?php foreach ($chips as [$k, $lbl, $ic]): ?>
     <button type="submit" name="mode" value="<?= $k ?>" class="tr-chip <?= $mode === $k ? 'active' : '' ?>" style="border:none;font-family:inherit;">
         <i class="fas <?= $ic ?>"></i> <?= $lbl ?>
@@ -324,7 +332,17 @@ $chips = [
 
     <span class="tr-sep"></span>
 
-    <input type="hidden" name="mode" value="range" id="modeRange">
+    <?php
+    // ئیشی تەواوبوو, one press away; the other filters stay as they are.
+    foreach (['completed' => ['تەواوبووی ئەم مانگە', 'fas fa-check'], 'pending' => ['تەواونەبووی ئەم مانگە', 'far fa-circle']] as $st => [$lbl, $ic]):
+        $quick = array_diff_key($_GET, ['from' => 1, 'to' => 1]);
+        $quick['mode'] = 'month'; $quick['status'] = $st;
+    ?>
+    <a href="?<?= htmlspecialchars(http_build_query($quick)) ?>" class="tr-chip <?= $mode === 'month' && $status === $st ? 'active' : '' ?>"><i class="<?= $ic ?>"></i> <?= $lbl ?></a>
+    <?php endforeach; ?>
+
+    <span class="tr-sep"></span>
+
     <label>لە</label>
     <input type="date" name="from" value="<?= htmlspecialchars($rangeFrom) ?>">
     <label>بۆ</label>
@@ -360,9 +378,9 @@ $chips = [
     <label><i class="fas fa-info-circle"></i> دۆخ</label>
     <select name="status">
         <option value="all"       <?= $status === 'all'       ? 'selected' : '' ?>>هەموو</option>
-        <option value="pending"   <?= $status === 'pending'   ? 'selected' : '' ?>>چاوەڕوان</option>
+        <option value="completed" <?= $status === 'completed' ? 'selected' : '' ?>>تەواو بووە</option>
+        <option value="pending"   <?= $status === 'pending'   ? 'selected' : '' ?>>تەواو نەبووە (بێ ✓)</option>
         <option value="approved"  <?= $status === 'approved'  ? 'selected' : '' ?>>پەسەند</option>
-        <option value="completed" <?= $status === 'completed' ? 'selected' : '' ?>>تەواوبوو</option>
         <option value="cancelled" <?= $status === 'cancelled' ? 'selected' : '' ?>>هەڵوەشاوە</option>
     </select>
 
@@ -617,7 +635,8 @@ if (!empty($activeFilterList)): ?>
                     <td><?= number_format($d['unit_price']) ?></td>
                     <td style="color:#f59e0b; font-weight:700;"><?= number_format($d['discount']) ?></td>
                     <td class="v-revenue"><?= number_format($d['final_price']) ?></td>
-                    <td><span class="status-badge st-<?= htmlspecialchars($d['status']) ?>"><?= $statusLabels[$d['status']] ?? $d['status'] ?></span></td>
+                    <td><span class="status-badge st-<?= htmlspecialchars($d['status']) ?>"><?= $statusLabels[$d['status']] ?? $d['status'] ?></span>
+                        <?php if ($d['status'] === 'completed' && $d['done_at']): ?><br><small style="color:#2e7d32;"><?= htmlspecialchars(substr($d['done_at'], 0, 10) . ($d['done_by_name'] ? ' · ' . $d['done_by_name'] : '')) ?></small><?php endif; ?></td>
                 </tr>
                 <?php endforeach; ?>
             </tbody>
