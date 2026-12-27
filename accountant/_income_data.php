@@ -47,6 +47,7 @@ require_once __DIR__ . '/../doctors/_daily_summary_lib.php';
 require_once __DIR__ . '/../classes/IncomeManualEntry.php';
 require_once __DIR__ . '/../includes/store-expense-share.php';
 require_once __DIR__ . '/../includes/income-detail.php';
+require_once __DIR__ . '/../classes/IncomeSheetColumns.php';
 
 $auth = new Auth();
 $auth->requireLogin();
@@ -275,6 +276,10 @@ foreach ($rows as &$r) {
     foreach ($colSel as $k) {
         $r['net'] -= $r[$k];
     }
+    // کۆی خەرجییەکان: every expense column of the row together (general, lab,
+    // store and the sheet's own columns), and ڕێژەی خەرجی: that ÷ بڕی.
+    $r['expTotal'] = $r['amount'] - $r['net'];
+    $r['expPct'] = IncomeSheetColumns::expensePercent($r['expTotal'], $r['amount']);
     $r['rate'] = $r['rate'] ?? null;
     $storeOn = in_array('store', $colSel, true) && $r['kind'] === 'doctor';
     foreach (['storeNormal', 'storeNormalDoc', 'storeImplant', 'storeImplantDoc'] as $k) {
@@ -309,7 +314,7 @@ foreach ($rows as &$r) {
 unset($r);
 
 $totals = ['count' => 0, 'amount' => 0.0, 'lab' => 0.0, 'store' => 0.0, 'general' => 0.0, 'net' => 0.0,
-           'doctorShare' => 0.0, 'centerShare' => 0.0, 'pool' => 0.0,
+           'doctorShare' => 0.0, 'centerShare' => 0.0, 'pool' => 0.0, 'expTotal' => 0.0,
            'storeNormal' => 0.0, 'storeNormalDoc' => 0.0, 'storeNormalCtr' => 0.0,
            'storeImplant' => 0.0, 'storeImplantDoc' => 0.0, 'storeImplantCtr' => 0.0];
 foreach ($rows as $r) {
@@ -317,6 +322,7 @@ foreach ($rows as $r) {
         $totals[$k] += $r[$k];
     }
 }
+$totals['expPct'] = IncomeSheetColumns::expensePercent($totals['expTotal'], $totals['amount']);
 
 // ── کۆڵۆمی تایبەت: the sheet's own columns and their entries ──────────
 $incomeColumns = new IncomeColumn();
@@ -386,7 +392,6 @@ $remaining = $sheetTotal - $expensesAll;
 // داهات before it is split. So the bottom reads as the accountant adds it up:
 //   کۆی گشتی (داهات) − خەرجی گشتی = ماوە (the کۆی گشتی column), then the two
 //   shares, the centre's own expenses, and what the centre keeps.
-require_once __DIR__ . '/../classes/IncomeSheetColumns.php';
 $columnExpenseLines = [];   // label => amount, shown under خەرجی گشتی
 foreach ($colSel as $k) {
     if (abs($totals[$k]) >= 0.5) {
@@ -398,7 +403,11 @@ foreach ($incColumns as $c) {
         $columnExpenseLines[$c['name']] = $totals['cols'][$c['id']];
     }
 }
-$columnExpenses = $totals['amount'] - $sheetTotal;
+$columnExpenses = $totals['expTotal'];
+// ڕێژەی خەرجی again with the centre's own expenses (rent, salaries: on no row
+// above) counted too: what the whole clinic spends of what it takes in.
+$allExpenses = $columnExpenses + $expensesAll;
+$allExpensesPct = IncomeSheetColumns::expensePercent($allExpenses, $totals['amount']);
 // The centre carries the clinic-wide expenses, so what it really keeps is its
 // share less خەرجیات (= ماوە − the doctors' shares).
 $centerAfterExpenses = $totals['centerShare'] - $expensesAll;

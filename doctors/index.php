@@ -50,7 +50,7 @@ require_once __DIR__ . '/../includes/header.php';
 .dc-filter .reset{height:38px;width:38px;display:grid;place-items:center;border-radius:10px;background:#f1f5f9;color:#64748b;text-decoration:none}
 
 /* ── clinic KPIs ── */
-.dc-kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-top:16px}
+.dc-kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-top:16px}
 .dc-kpi{display:flex;align-items:center;gap:10px;background:#fff;border-radius:14px;padding:12px;min-width:0;
     box-shadow:0 1px 2px rgba(15,23,42,.05),0 4px 14px -8px rgba(15,23,42,.15)}
 .dc-kpi .ic{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:0 0 auto;font-size:15px;background:var(--kb);color:var(--k)}
@@ -108,6 +108,7 @@ require_once __DIR__ . '/../includes/header.php';
 .dc-list li:last-child{border-bottom:0}
 .dc-list .ic{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;flex:0 0 auto;font-size:11px;background:var(--soft);color:var(--c1)}
 .dc-list .lb{flex:1;min-width:0;font-size:12.5px;color:#475569;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dc-list .lb small{display:block;margin-top:1px;font-size:10.5px;line-height:1.5;color:#94a3b8;white-space:normal}
 .dc-list b{direction:ltr;font-size:13.5px;font-weight:700;color:#0f172a;white-space:nowrap;font-variant-numeric:tabular-nums}
 .dc-list li.pos .ic{background:#ecfdf5;color:#059669}.dc-list li.pos b{color:#047857}
 .dc-list li.neg .ic{background:#fff7ed;color:#ea580c}.dc-list li.neg b{color:#c2410c}
@@ -128,6 +129,7 @@ require_once __DIR__ . '/../includes/header.php';
 .dc-empty{margin-top:20px;background:#fff;border-radius:20px;padding:48px;text-align:center;color:#64748b;box-shadow:0 4px 14px -8px rgba(15,23,42,.15)}
 .dc-empty i{display:block;margin-bottom:10px;font-size:34px;color:#c7d2fe}
 
+@media(max-width:1600px){.dc-kpis{grid-template-columns:repeat(4,1fr)}}
 @media(max-width:1100px){.dc-kpis{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:700px){
     .dc-kpis{grid-template-columns:repeat(2,1fr)}
@@ -194,6 +196,8 @@ require_once __DIR__ . '/../includes/header.php';
         ['وەرگیراو',           dsMoney($totals['received']), 'fa-hand-holding-usd',    '#059669', '#ecfdf5', '#047857'],
         ['ماوە',               dsMoney($totals['left']),     'fa-hourglass-half',      '#d97706', '#fffbeb', '#b45309'],
         ['گەڕاوەی قەرزی کۆن',  dsMoney($totals['oldDebt']),  'fa-undo-alt',            '#059669', '#ecfdf5', '#047857'],
+        ['کۆی خەرجییەکان',     dsMoney($totals['expenses']), 'fa-receipt',             '#ea580c', '#fff7ed', '#c2410c'],
+        ['ڕێژەی خەرجی',        IncomeSheetColumns::percentText($totals['expPct']), 'fa-percent', '#ea580c', '#fff7ed', $totals['expPct'] > 100 ? '#dc2626' : '#c2410c'],
         ['قەرزی ماوەی گشتی',   dsMoney($totals['debt']),     'fa-exclamation-triangle', '#dc2626', '#fef2f2', '#dc2626'],
     ];
     ?>
@@ -247,10 +251,10 @@ require_once __DIR__ . '/../includes/header.php';
             </div>
 
             <ul class="dc-list">
-                <?php foreach (dcMoneyList($c) as [$label, $value, $icon, $style]): ?>
+                <?php foreach (dcMoneyList($c) as [$label, $value, $icon, $style, $note]): ?>
                 <li class="<?= $style ?>">
                     <span class="ic"><i class="fas <?= $icon ?>"></i></span>
-                    <span class="lb"><?= dsEsc($label) ?></span>
+                    <span class="lb"><?= dsEsc($label) ?><?php if ($note !== ''): ?><small><?= dsEsc($note) ?></small><?php endif; ?></span>
                     <b><?= dsEsc($value) ?></b>
                 </li>
                 <?php endforeach; ?>

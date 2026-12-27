@@ -14,12 +14,18 @@
  * The outstanding debt line uses the accountant's own definition
  * (v_case_financial_summary, open cases with a positive balance — the same
  * query accountant/financial-summary.php totals for the whole clinic).
+ *
+ * کۆی خەرجییەکان and ڕێژەی خەرجی are the income sheet's (IncomeSheetColumns):
+ * every expense in the doctor's name — lab, store, general and the sheet's own
+ * columns — and what part that is of all the money received from his patients
+ * (وەرگیراو + گەڕاوەی قەرزی کۆن), so both pages give a doctor the same figure.
  */
 
 require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/Permission.php';
 require_once __DIR__ . '/_daily_summary_lib.php';
+require_once __DIR__ . '/../classes/IncomeSheetColumns.php';
 
 $db = Database::getInstance();
 $auth = new Auth();
@@ -99,7 +105,8 @@ usort($cards, function ($a, $b) {
 });
 
 $totals = ['visits' => 0, 'work' => 0, 'exam' => 0, 'gross' => 0.0, 'disc' => 0.0, 'net' => 0.0,
-           'received' => 0.0, 'left' => 0.0, 'oldDebt' => 0.0, 'debt' => 0.0];
+           'received' => 0.0, 'left' => 0.0, 'oldDebt' => 0.0, 'debt' => 0.0,
+           'cashIn' => 0.0, 'expenses' => 0.0];
 foreach ($cards as $c) {
     $totals['visits']   += $c['m']['work']['total'];
     $totals['work']     += $c['m']['work']['treatment_visits'];
@@ -111,26 +118,43 @@ foreach ($cards as $c) {
     $totals['left']     += $c['m']['newDebtToday'];
     $totals['oldDebt']  += $c['m']['oldDebtCollected'];
     $totals['debt']     += $c['debt_total'];
+    $totals['cashIn']   += $c['m']['cashIn'];
+    $totals['expenses'] += $c['m']['doctorExpenses'];
 }
+// of all the money together, not the average of the doctors' percentages
+$totals['expPct'] = IncomeSheetColumns::expensePercent($totals['expenses'], $totals['cashIn']);
 $clinicPct = $totals['net'] > 0 ? min(100, (int)round($totals['received'] / $totals['net'] * 100)) : 0;
 
 /**
  * A card's money lines, top to bottom in the daily summary's order:
- * [label, value, icon, style] — style '' | net | pos | neg | debt.
+ * [label, value, icon, style, note] — style '' | net | pos | neg | debt; the
+ * note is a small line under the label ('' for none).
  * The page and the PDF both print exactly this list.
  */
 function dcMoneyList(array $c): array
 {
     $m = $c['m'];
+    // what the expenses are made of, the kinds he has only (a no-break space
+    // keeps each amount beside its name when the line wraps)
+    $kinds = ['تاقیگە' => $m['labExpense'], 'کۆگا' => $m['storeExpense'], 'گشتی' => $m['generalExpense']];
+    foreach ($m['columnCharges'] as $charge) {
+        $kinds[$charge['name']] = ($kinds[$charge['name']] ?? 0) + $charge['amount'];
+    }
+    $kinds = array_filter($kinds, fn($amount) => abs($amount) >= 0.5);
+    $expPct = IncomeSheetColumns::expensePercent($m['doctorExpenses'], $m['cashIn']);
     return [
-        ['کۆی گشتی پارە',        dsMoney($m['grossBilled']),      'fa-coins',                ''],
-        ['داشکێنراو',             dsMoney($m['invoiceDisc']),      'fa-tags',                 'neg'],
-        ['ماوەی دوای داشکێنراو', dsMoney($m['invoiceNet']),       'fa-wallet',               'net'],
-        ['وەرگیراو',              dsMoney($m['treatmentCash']),    'fa-arrow-down',           'pos'],
-        ['ماوە',                  dsMoney($m['newDebtToday']),     'fa-hourglass-half',       'neg'],
-        ['گەڕاوەی قەرزی کۆن',     dsMoney($m['oldDebtCollected']), 'fa-undo-alt',             'pos'],
+        ['کۆی گشتی پارە',        dsMoney($m['grossBilled']),      'fa-coins',                '', ''],
+        ['داشکێنراو',             dsMoney($m['invoiceDisc']),      'fa-tags',                 'neg', ''],
+        ['ماوەی دوای داشکێنراو', dsMoney($m['invoiceNet']),       'fa-wallet',               'net', ''],
+        ['وەرگیراو',              dsMoney($m['treatmentCash']),    'fa-arrow-down',           'pos', ''],
+        ['ماوە',                  dsMoney($m['newDebtToday']),     'fa-hourglass-half',       'neg', ''],
+        ['گەڕاوەی قەرزی کۆن',     dsMoney($m['oldDebtCollected']), 'fa-undo-alt',             'pos', ''],
+        ['کۆی خەرجییەکان',       dsMoney($m['doctorExpenses']),   'fa-receipt',              'neg',
+            implode(' · ', array_map(fn($name, $amount) => $name . "\u{00A0}" . dsMoney($amount), array_keys($kinds), $kinds))],
+        ['ڕێژەی خەرجی',          IncomeSheetColumns::percentText($expPct), 'fa-percent',     $expPct > 100 ? 'debt' : 'neg',
+            'لە کۆی پارەی وەرگیراو: ' . dsMoney($m['cashIn'])],
         ['قەرزی ماوە (' . dsMoney($c['debt_patients']) . ' نەخۆش)',
-                                  dsMoney($c['debt_total']),       'fa-exclamation-triangle', 'debt'],
+                                  dsMoney($c['debt_total']),       'fa-exclamation-triangle', 'debt', ''],
     ];
 }
 

@@ -88,8 +88,9 @@ $manReturn = $rangeQs($from, $to);
 .inc-sheet.is-full .inc-title{margin-top:0}
 .inc-sheet.is-full .inc-scroll{overflow:visible}
 .inc-sheet.is-full .inc-tbl{min-width:0}
-.inc-sheet.is-full .inc-tbl th{padding:7px 6px;font-size:12px}
-.inc-sheet.is-full .inc-tbl td{padding:6px;font-size:12.5px}
+.inc-sheet.is-full .inc-tbl th{padding:6px 4px;font-size:12px;white-space:normal}
+.inc-sheet.is-full .inc-tbl td{padding:6px 4px;font-size:12.5px}
+.inc-sheet.is-full .inc-sh{gap:3px}
 body.inc-full-open{overflow:hidden}
 .inc-tbl{width:100%;border-collapse:collapse;min-width:820px}
 .inc-tbl th{background:#cfe6f3;color:#0c4a6e;font-size:12.5px;font-weight:700;padding:9px 10px;border:1px solid #9cc5dc;white-space:nowrap}
@@ -120,6 +121,11 @@ body.inc-full-open{overflow:hidden}
 .inc-tbl td.doc{color:#5b21b6;background:#faf8ff}
 .inc-tbl td.ctr{color:#0f766e;font-weight:700;background:#f4fdfb}
 .inc-tbl td.ctr.neg{color:#dc2626}
+/* کۆی خەرجییەکان · ڕێژەی خەرجی */
+.inc-tbl th.exs{background:#ffedd5;color:#9a3412;border-color:#fdba74}
+.inc-tbl td.exs{color:#c2410c;background:#fffaf5;font-weight:700}
+.inc-tbl td.over{color:#dc2626}
+.inc-tbl tr.tot td.exs{background:#ffedd5}
 .inc-tbl tr.tot td.doc{background:#ede9fe}
 .inc-tbl tr.tot td.ctr{background:#ccfbf1}
 .inc-sh{display:flex;align-items:center;justify-content:space-between;gap:6px}
@@ -154,20 +160,22 @@ body.inc-full-open{overflow:hidden}
     background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12.5px;line-height:1.7}
 .inc-note a{font-weight:700;color:#b45309;white-space:nowrap}
 
-.inc-foot{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:16px}
+.inc-foot{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:16px}
 .inc-box{border:1px solid #d5e3ec;border-radius:12px;padding:10px 14px;background:#f8fafc}
 .inc-box .k{font-size:12px;color:#64748b}
 .inc-box .v{font-size:20px;font-weight:800;direction:ltr;text-align:right;font-variant-numeric:tabular-nums;margin-top:2px}
 .inc-box .s{font-size:11px;color:#94a3b8;margin-top:3px}
 .inc-box.total .v{color:#0369a1}
 .inc-box.exp .v{color:#c2410c}
+.inc-box.pct{background:#fff7ed;border-color:#fed7aa}
+.inc-box.pct .v{color:#c2410c}
+.inc-box.pct .s b{color:#c2410c;font-size:12.5px}
 .inc-box.left{background:#ecfdf5;border-color:#bbf7d0}
 .inc-box.left .v{color:#047857}
 .inc-box.left.neg{background:#fef2f2;border-color:#fecaca}
 .inc-box.left.neg .v{color:#dc2626}
 .inc-split{margin-top:10px}
-.inc-foot.inc-split{grid-template-columns:repeat(4,1fr)}
-@media(max-width:1100px){.inc-foot.inc-split{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:1100px){.inc-foot{grid-template-columns:repeat(2,1fr)}}
 .inc-box.doc{background:#faf8ff;border-color:#ddd6fe}
 .inc-box.doc .v{color:#5b21b6}
 .inc-box.ctr{background:#f0fdfa;border-color:#99f6e4}
@@ -176,7 +184,7 @@ body.inc-full-open{overflow:hidden}
 .inc-box.cnet .v{color:#047857}
 .inc-box.cnet.neg{background:#fef2f2;border-color:#fecaca}
 .inc-box.cnet.neg .v{color:#dc2626}
-@media(max-width:760px){.inc-foot,.inc-foot.inc-split{grid-template-columns:1fr}.inc-head{grid-template-columns:1fr}.inc-head .en{text-align:right}.inc-days{margin-inline-start:0}}
+@media(max-width:760px){.inc-foot{grid-template-columns:1fr}.inc-head{grid-template-columns:1fr}.inc-head .en{text-align:right}.inc-days{margin-inline-start:0}}
 </style>
 
 <div class="inc">
@@ -300,6 +308,8 @@ body.inc-full-open{overflow:hidden}
                         <th<?= $rs ?>>#</th><th<?= $rs ?>>ناوەڕۆک</th><th<?= $rs ?>>ژمارە</th><?php if ($showCol('amount')): ?><th<?= $rs ?>><?= dsEsc($colName('amount')) ?></th><?php endif; ?>
                         <?php foreach ($expCols as $k): ?><?php if ($k === 'store'): ?><th colspan="<?= count($storeParts) ?>" class="sto"><?= dsEsc($colName('store')) ?></th><?php else: ?><th<?= $rs ?>><?= dsEsc($colName($k)) ?></th><?php endif; ?><?php endforeach; ?>
                         <?php foreach ($incColumns as $c): ?><th class="cus"<?= $rs ?>><?= dsEsc($c['name']) ?></th><?php endforeach; ?>
+                        <?php if ($showCol('expTotal')): ?><th class="exs"<?= $rs ?>><?= dsEsc($colName('expTotal')) ?><small>هەموو ستوونەکانی خەرجی</small></th><?php endif; ?>
+                        <?php if ($showCol('expPct')): ?><th class="exs"<?= $rs ?>><?= dsEsc($colName('expPct')) ?><small>کۆی خەرجی ÷ بڕی</small></th><?php endif; ?>
                         <?php if ($showCol('pool')): ?><th<?= $rs ?>><?= dsEsc($colName('pool')) ?><small>بڕی − گشتی − تاقیگە</small></th><?php endif; ?>
                         <?php if ($showCol('doctorShare')): ?><th class="doc"<?= $rs ?>><?= dsEsc($colName('doctorShare')) ?><small>بە ڕێژەی خۆی − بەشی لە کۆگا (ئاسایی + Implant)</small></th><?php endif; ?>
                         <?php if ($showCol('centerShare')): ?><th class="ctr"<?= $rs ?>><?= dsEsc($colName('centerShare')) ?><small>بۆ <?= htmlspecialchars(Branding::shortName()) ?></small></th><?php endif; ?>
@@ -381,6 +391,8 @@ body.inc-full-open{overflow:hidden}
                             <?php endif; ?>
                         </td>
                         <?php endforeach; ?>
+                        <?php if ($showCol('expTotal')): ?><td class="n exs"><?= incCell($r['expTotal']) ?></td><?php endif; ?>
+                        <?php if ($showCol('expPct')): ?><td class="n exs<?= ($r['expPct'] ?? 0) > 100 ? ' over' : '' ?>"><?= IncomeSheetColumns::percentText($r['expPct']) ?></td><?php endif; ?>
                         <?php if ($showCol('pool')): ?><td class="n net<?= $r['pool'] < 0 ? ' neg' : '' ?>"><?= incCell($r['pool']) ?></td><?php endif; ?>
                         <?php if ($showCol('doctorShare')): ?>
                         <td class="n doc">
@@ -412,6 +424,8 @@ body.inc-full-open{overflow:hidden}
                         <?php else: foreach ($storeParts as [$field, $cls]): ?><td class="n <?= $cls ?>"><?= dsMoney($totals[$field]) ?></td><?php endforeach; endif; ?>
                         <?php endforeach; ?>
                         <?php foreach ($incColumns as $c): ?><td class="n cus"><?= dsMoney($totals['cols'][$c['id']]) ?></td><?php endforeach; ?>
+                        <?php if ($showCol('expTotal')): ?><td class="n exs"><?= incCell($totals['expTotal']) ?: '0' ?></td><?php endif; ?>
+                        <?php if ($showCol('expPct')): ?><td class="n exs"><?= IncomeSheetColumns::percentText($totals['expPct']) ?></td><?php endif; ?>
                         <?php if ($showCol('pool')): ?><td class="n"><?= $totals['pool'] < 0 ? '(' . dsMoney(abs($totals['pool'])) . ')' : dsMoney($totals['pool']) ?></td><?php endif; ?>
                         <?php if ($showCol('doctorShare')): ?><td class="n doc"><?= incCell($totals['doctorShare']) ?: '0' ?></td><?php endif; ?>
                         <?php if ($showCol('centerShare')): ?><td class="n ctr"><?= incCell($totals['centerShare']) ?: '0' ?></td><?php endif; ?>
@@ -440,6 +454,11 @@ body.inc-full-open{overflow:hidden}
                 <div class="k">ماوە</div>
                 <div class="v"><?= $sheetTotal < 0 ? '(' . dsMoney(abs($sheetTotal)) . ')' : dsMoney($sheetTotal) ?></div>
                 <div class="s">کۆی گشتی − خەرجی گشتی = پشکی دکتۆران + پشکی سەنتەر</div>
+            </div>
+            <div class="inc-box pct">
+                <div class="k"><?= dsEsc(IncomeSheetColumns::label('expPct')) ?></div>
+                <div class="v"><?= IncomeSheetColumns::percentText($totals['expPct']) ?></div>
+                <div class="s">خەرجی گشتی ÷ کۆی گشتی<?php if (abs($expensesAll) >= 0.5): ?><br>لەگەڵ خەرجیاتی سەنتەر: <b><bdi dir="ltr"><?= IncomeSheetColumns::percentText($allExpensesPct) ?></bdi></b> (<?= incSigned($allExpenses) ?>)<?php endif; ?></div>
             </div>
         </div>
 

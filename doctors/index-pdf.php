@@ -40,9 +40,9 @@ body { font-family: nrt; direction: rtl; font-size: 9pt; color: #0f172a; }
 .meta td { border: 1px solid #cbd5e1; background: #f1f5f9; padding: 1.4mm 3mm; font-size: 8.5pt; }
 .meta td.k { color: #1e3a8a; font-weight: bold; }
 
-/* clinic totals: two rows of five */
+/* clinic totals: two rows of six */
 .kpis { width: 100%; border-collapse: separate; border-spacing: 1.5mm; margin: 0 -1.5mm 3mm; }
-.kpis td { background: #f1f5f9; padding: 2mm 2.5mm; width: 20%; }
+.kpis td { background: #f1f5f9; padding: 2mm 2.5mm; width: 16.6%; }
 .kpis .k { font-size: 7.5pt; color: #64748b; }
 .kpis .v { font-size: 11.5pt; font-weight: bold; direction: ltr; text-align: right; }
 .kpis td.hl { background: #4f46e5; }
@@ -103,19 +103,23 @@ if (!$cards) {
         ['وەرگیراو',          dsMoney($totals['received']), '#047857'],
         ['ماوە',              dsMoney($totals['left']),     '#b45309'],
         ['گەڕاوەی قەرزی کۆن', dsMoney($totals['oldDebt']),  '#047857'],
+        ['کۆی خەرجییەکان',    dsMoney($totals['expenses']), '#c2410c'],
+        ['ڕێژەی خەرجی',       IncomeSheetColumns::percentText($totals['expPct']), $totals['expPct'] > 100 ? '#dc2626' : '#c2410c'],
         ['قەرزی ماوەی گشتی',  dsMoney($totals['debt']),     '#dc2626'],
     ];
     // Styles inline: mPDF does not apply ".kpis .v"-style descendant rules to
     // divs inside cells, which left the highlighted tile dark-on-indigo.
     $html .= '<table class="kpis">';
-    foreach (array_chunk($kpis, 5, true) as $rowKpis) {
+    foreach (array_chunk($kpis, 6, true) as $rowKpis) {
         $html .= '<tr>';
         foreach ($rowKpis as $i => [$label, $value, $color]) {
             $hl = $i === 5;
+            // mPDF puts a bare «44.4%» as «%44.4» in a right-to-left line
+            $text = substr($value, -1) === '%' ? '<bdo dir="ltr" style="font-weight:bold;">' . dsEsc($value) . '</bdo>' : dsEsc($value);
             $html .= '<td style="background:' . ($hl ? '#4f46e5' : '#f1f5f9') . ';">'
                 . '<div style="font-size:7.5pt;color:' . ($hl ? '#e0e7ff' : '#64748b') . ';">' . dsEsc($label) . '</div>'
                 . '<div style="font-size:11.5pt;font-weight:bold;direction:ltr;text-align:right;color:'
-                . ($hl ? '#ffffff' : ($color ?: '#0f172a')) . ';">' . dsEsc($value) . '</div></td>';
+                . ($hl ? '#ffffff' : ($color ?: '#0f172a')) . ';">' . $text . '</div></td>';
         }
         $html .= '</tr>';
     }
@@ -150,12 +154,13 @@ if (!$cards) {
         }
         $h .= '</tr>';
         // the money list, exactly as on the page
-        foreach (dcMoneyList($c) as [$label, $value, , $style]) {
+        foreach (dcMoneyList($c) as [$label, $value, , $style, $note]) {
             $isNet = $style === 'net';
             $bg = $isNet ? ' style="background:' . $soft . ';"' : '';
             $vColor = $isNet ? ' style="background:' . $soft . ';color:' . $c1 . ';"' : '';
             $h .= '<tr class="' . $style . '">'
-                . '<td class="lb" colspan="2"' . $bg . '>' . dsEsc($label) . '</td>'
+                . '<td class="lb" colspan="2"' . $bg . '>' . dsEsc($label)
+                . ($note !== '' ? '<div style="font-size:7pt;color:#64748b;">' . dsEsc($note) . '</div>' : '') . '</td>'
                 . '<td class="v" colspan="2"' . $vColor . '>' . dsEsc($value) . '</td>'
                 . '</tr>';
         }

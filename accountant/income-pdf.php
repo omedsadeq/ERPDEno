@@ -35,7 +35,7 @@ $expCols = IncomeSheetColumns::expenseKeys($colSel);
 $storeParts = IncomeSheetColumns::storeParts();
 $storeCols = in_array('store', $expCols, true);
 $numCols = (int)$showCol('amount') + count(array_diff($expCols, ['store'])) + count($storeParts) + count($pdfColumns)
-    + (int)$showCol('pool') + (int)$showCol('doctorShare') + (int)$showCol('centerShare');
+    + (int)$showCol('expTotal') + (int)$showCol('expPct') + (int)$showCol('pool') + (int)$showCol('doctorShare') + (int)$showCol('centerShare');
 $landscape = $numCols >= 8;
 $numWidth = min(30, (int)floor(($landscape ? 225 : 125) / $numCols));
 $rs = $storeCols ? ' rowspan="2"' : '';
@@ -62,6 +62,9 @@ body { font-family: nrt; direction: rtl; font-size: 10pt; color: #0f172a; }
 .tbl td.sm { font-size: 7.5pt; color: #475569; }
 .tbl td.doc { color: #5b21b6; }
 .tbl td.ctr { color: #0f766e; font-weight: bold; }
+.tbl th.exs { background: #ffedd5; color: #9a3412; }
+.tbl td.exs { color: #c2410c; font-weight: bold; }
+.tbl td.pc { width: 12mm; }
 .rt { font-size: 7pt; color: #6d28d9; }
 .note { margin: 0 0 2mm; padding: 1.3mm 2.5mm; border: 1px solid #fde68a; background: #fffbeb; color: #92400e; font-size: 8.5pt; }
 .tbl td.en { direction: ltr; text-align: center; }
@@ -95,6 +98,8 @@ body { font-family: nrt; direction: rtl; font-size: 10pt; color: #0f172a; }
         . ($showCol('amount') ? '<th' . $rs . '>' . dsEsc($colName('amount')) . '</th>' : '')
         . implode('', array_map(fn($k) => $k === 'store' ? '<th colspan="' . count($storeParts) . '" class="sto">' . dsEsc($colName('store')) . '</th>' : '<th' . $rs . '>' . dsEsc($colName($k)) . '</th>', $expCols))
         . implode('', array_map(fn($c) => '<th' . $rs . '>' . dsEsc($c['name']) . '</th>', $pdfColumns)) . '
+        ' . ($showCol('expTotal') ? '<th class="exs"' . $rs . '>' . dsEsc($colName('expTotal')) . '</th>' : '') . '
+        ' . ($showCol('expPct') ? '<th class="exs"' . $rs . '>' . dsEsc($colName('expPct')) . '</th>' : '') . '
         ' . ($showCol('pool') ? '<th' . $rs . '>' . dsEsc($colName('pool')) . '</th>' : '') . '
         ' . ($showCol('doctorShare') ? '<th class="doc"' . $rs . '>' . dsEsc($colName('doctorShare')) . '</th>' : '') . '
         ' . ($showCol('centerShare') ? '<th class="ctr"' . $rs . '>' . dsEsc($colName('centerShare')) . '</th>' : '') . '
@@ -130,6 +135,8 @@ foreach ($rows as $i => $r) {
         . implode('', array_map(fn($k) => $k === 'store' ? $storeCells($r, $grp, $money)
             : '<td class="n"' . $grp . '>' . $money($r[$k]) . '</td>', $expCols))
         . implode('', array_map(fn($c) => '<td class="n"' . $grp . '>' . $money($r['cols'][$c['id']] ?? 0.0) . '</td>', $pdfColumns))
+        . ($showCol('expTotal') ? '<td class="n exs"' . $grp . '>' . $money($r['expTotal']) . '</td>' : '')
+        . ($showCol('expPct') ? '<td class="n exs pc"' . $grp . '>' . IncomeSheetColumns::percentText($r['expPct']) . '</td>' : '')
         . ($showCol('pool') ? '<td class="n"' . $grp . '>' . $money($r['pool']) . '</td>' : '')
         . ($showCol('doctorShare') ? '<td class="n doc"' . $grp . '>' . ($r['kind'] === 'doctor'
             ? $money($r['doctorShare']) . ' <span class="rt">' . $rateText($r['rate']) . '</span>' : '') . '</td>' : '')
@@ -143,6 +150,8 @@ $html .= '<tr class="tot">
         . implode('', array_map(fn($k) => $k === 'store' ? $storeCells($totals, '', 'dsMoney')
             : '<td class="n">' . dsMoney($totals[$k]) . '</td>', $expCols))
         . implode('', array_map(fn($c) => '<td class="n">' . dsMoney($totals['cols'][$c['id']]) . '</td>', $pdfColumns))
+        . ($showCol('expTotal') ? '<td class="n exs">' . ($money($totals['expTotal']) ?: '0') . '</td>' : '')
+        . ($showCol('expPct') ? '<td class="n exs pc">' . IncomeSheetColumns::percentText($totals['expPct']) . '</td>' : '')
         . ($showCol('pool') ? '<td class="n">' . ($totals['pool'] < 0 ? '(' . dsMoney(abs($totals['pool'])) . ')' : dsMoney($totals['pool'])) . '</td>' : '')
         . ($showCol('doctorShare') ? '<td class="n doc">' . ($money($totals['doctorShare']) ?: '0') . '</td>' : '')
         . ($showCol('centerShare') ? '<td class="n ctr">' . ($money($totals['centerShare']) ?: '0') . '</td>' : '') . '
@@ -169,6 +178,11 @@ if ($columnExpenseLines) {
         fn($l, $v) => $l . ' ' . dsMoney($v), array_keys($columnExpenseLines), $columnExpenseLines))) . '</span>', 'sub'];
 }
 $footRows[] = ['ماوە', $signed($sheetTotal), 'color:' . ($sheetTotal < 0 ? '#dc2626' : '#0369a1') . ';'];
+$footRows[] = [IncomeSheetColumns::label('expPct'), IncomeSheetColumns::percentText($totals['expPct']), 'color:#c2410c;'];
+if (abs($expensesAll) >= 0.5) {
+    $footRows[] = ['', '<span class="sub">لەگەڵ خەرجیاتی سەنتەر: ' . $bdo(IncomeSheetColumns::percentText($allExpensesPct))
+        . ' — ' . $bdo(dsMoney($allExpenses)) . '</span>', 'sub'];
+}
 $footRows[] = ['پشکی دکتۆران', $money($totals['doctorShare']) ?: '0', 'color:#5b21b6;'];
 $footRows[] = ['پشکی سەنتەر', $money($totals['centerShare']) ?: '0', 'color:#0f766e;'];
 $footRows[] = ['خەرجیاتی سەنتەر', dsMoney($expensesAll), 'color:#c2410c;'];

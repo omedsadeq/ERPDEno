@@ -29,6 +29,8 @@ class IncomeSheetColumns
         'storeImplant'    => ['Implant', 'store'],
         'storeImplantDoc' => ['سەر دکتۆر', 'store'],
         'storeImplantCtr' => ['لێزان', 'store'],
+        'expTotal'        => ['کۆی خەرجییەکان', 'result'],
+        'expPct'          => ['ڕێژەی خەرجی', 'result'],
         'pool'            => ['کۆی ماوە دوای خەرجی', 'result'],
         'doctorShare'     => ['پشکی دکتۆر', 'result'],
         'centerShare'     => ['پشکی سەنتەر', 'result'],
@@ -49,6 +51,23 @@ class IncomeSheetColumns
     public const NOT_HIDEABLE = ['store'];
 
     private static ?array $all = null;
+
+    /** ڕێژەی خەرجی: what part of the money received (بڕی) the expenses are, in %; null when nothing came in. */
+    public static function expensePercent(float $expenses, float $income): ?float
+    {
+        return $income >= 0.5 ? $expenses / $income * 100 : null;
+    }
+
+    /** 50 → «50%», 34.52 → «34.5%», null (no income to compare with) → «—». */
+    public static function percentText(?float $percent): string
+    {
+        if ($percent === null) {
+            return '—';
+        }
+        $text = number_format($percent, 1, '.', ',');
+        $text = substr($text, -2) === '.0' ? substr($text, 0, -2) : $text;
+        return ($text === '-0' ? '0' : $text) . '%';
+    }
 
     /** key => ['label', 'default', 'hidden', 'section'] */
     public static function all(): array
