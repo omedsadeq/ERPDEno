@@ -11,6 +11,7 @@ require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/CaseManager.php';
 require_once __DIR__ . '/../classes/Payment.php';
+require_once __DIR__ . '/../classes/PatientDebt.php';
 
 // Check authentication
 $auth = new Auth();
@@ -49,6 +50,9 @@ $treatments = $caseManager->getTreatments($caseId);
 // Get payments
 $payments = $paymentManager->getByCase($caseId);
 
+// The case's debt, from the one place every page reads it
+$money = PatientDebt::byCase([$caseId])[$caseId];
+
 // Build response
 $response = [
     'success' => true,
@@ -59,8 +63,9 @@ $response = [
         'patient_phone' => $case['patient_phone'],
         'doctor_name' => $case['doctor_name'],
         'total_amount' => $case['total_amount'],
-        'discount_amount' => $case['discount_amount'],
+        'discount_amount' => max((float)$case['discount_amount'], $money['discount']),
         'paid_amount' => $case['paid_amount'],
+        'remaining' => $money['balance'],
         'status' => $case['status'],
         'created_at' => date('Y-m-d H:i', strtotime($case['created_at'])),
         'treatment_count' => count($treatments),

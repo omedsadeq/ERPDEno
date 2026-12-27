@@ -37,6 +37,7 @@ $sortDir = $_GET['dir'] ?? (in_array($sortBy, ['next_installment_due_date', 'wor
 $debtTypeFilter = $_GET['debt_type'] ?? '';
 $installmentDueFilter = $_GET['installment_due'] ?? '';
 $installmentDate = $_GET['installment_date'] ?? '';
+(new Installment())->refreshStale(); // older plans are lined up once with what is really owed
 $dueFilter = $_GET['due_filter'] ?? '';
 $dueDate = $_GET['due_date'] ?? '';
 $dueFrom = $_GET['due_from'] ?? '';
@@ -99,7 +100,7 @@ $dcUrl = function (array $query = []) use ($doctorFilter) {
     $query = http_build_query($query + ($doctorFilter ? ['doctor' => $doctorFilter] : []));
     return APP_URL . '/accountant/debt-collection.php' . ($query !== '' ? '?' . htmlspecialchars($query) : '');
 };
-$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter);
+$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter, (string)($_GET['work'] ?? ''));
 $callStatusLabels = DebtCollection::getCallStatusLabels();
 $callStatusColors = DebtCollection::getCallStatusColors();
 
@@ -231,6 +232,10 @@ $waNumber = function ($phone) {
 .dc-table tbody tr.row-follow-up-due:hover td:last-child { background: #ffecec; }
 .dc-table tbody tr.row-promised td:last-child { background: #f2f9ff; }
 .dc-table tbody tr.row-promised:hover td:last-child { background: #e8f4ff; }
+
+/* The debt stands beside the name, so it is on the screen at every width */
+.dc-table .cell-debt { white-space: nowrap; }
+.dc-table .cell-debt .dc-sub, .dc-table .cell-total .dc-sub { white-space: normal; max-width: 120px; }
 
 /* Hide secondary columns as the screen narrows (actions stay) */
 @media (max-width: 1950px) {
@@ -625,6 +630,11 @@ $waNumber = function ($phone) {
             <option value="today" <?= $installmentDueFilter === 'today' ? 'selected' : '' ?>>قیستی ئەمڕۆ</option>
             <option value="upcoming" <?= $installmentDueFilter === 'upcoming' ? 'selected' : '' ?>>قیستی داهاتوو</option>
         </select>
+        <select name="work" title="بەپێی نیشانەی «ئیشی تەواوبوو». تەنها بۆ جیاکردنەوەی لیستەکەیە، ژمارەی قەرز ناگۆڕێت">
+            <option value="">هەموو ئیشەکان</option>
+            <option value="done" <?= ($_GET['work'] ?? '') === 'done' ? 'selected' : '' ?>>ئیشەکانی تەواوبوون ✓</option>
+            <option value="open" <?= ($_GET['work'] ?? '') === 'open' ? 'selected' : '' ?>>ئیشی ماوە یان ✓ نەکراوە</option>
+        </select>
         <input type="date" name="installment_date" value="<?= htmlspecialchars($installmentDate) ?>" title="فلتەر بە بەرواری قیست">
         <select name="sort">
             <option value="total_debt" <?= $sortBy === 'total_debt' ? 'selected' : '' ?>>ڕیزکردن: قەرز</option>
@@ -658,13 +668,13 @@ $waNumber = function ($phone) {
                 <tr>
                     <th class="cell-no">#</th>
                     <th>نەخۆش</th>
+                    <th>ماوەی قەرز</th>
                     <th>دکتۆر</th>
                     <th>بەرواری ئیش</th>
                     <th>کاتی پارەدان</th>
                     <th>ژمارەی مۆبایل</th>
                     <th class="cell-total">کۆی گشتی</th>
                     <th class="cell-paid">دراوە</th>
-                    <th>ماوەی قەرز</th>
                     <th class="cell-type">جۆری قەرز</th>
                     <th class="cell-last-pay">دوایین پارەدان</th>
                     <th>دۆخی پەیوەندی</th>
@@ -808,6 +818,12 @@ $waNumber = function ($phone) {
                             <span class="patient-code"><?= htmlspecialchars($debtor['patient_code']) ?></span>
                         </div>
                     </td>
+                    <td class="cell-debt">
+                        <span class="amount-debt"><?= number_format($debtor['total_debt']) ?></span>
+                        <?php if (($partsText = PatientDebt::partsText($debtor)) !== ''): ?>
+                        <span class="dc-sub"><?= $partsText ?></span>
+                        <?php endif; ?>
+                    </td>
                     <td>
                         <?php // Each doctor's part only where there is more than one, and never to a doctor who sees only their own.
                         $showParts = $dcDoctorId === null && count($debtor['doctors']) > 1; ?>
@@ -869,14 +885,13 @@ $waNumber = function ($phone) {
                     <td class="cell-total">
                         <span class="amount-total"><?= number_format($debtor['total_amount']) ?></span>
                         <?php if ($debtor['discount'] > 0.009): ?>
-                        <span class="dc-sub">داشکاندن: <?= number_format($debtor['discount']) ?></span>
+                        <span class="dc-sub" title="ئەم کۆیە دوای داشکاندنە">دوای داشکاندنی <?= number_format($debtor['discount']) ?></span>
                         <?php endif; ?>
                         <?php if ($debtor['unapproved'] > 0.009): ?>
-                        <span class="dc-sub" title="وەسڵێک کە هێشتا ژمێریاری پەسەندی نەکردووە؛ لە ماوەی قەرزدا نییە">پەسەندنەکراو: <?= number_format($debtor['unapproved']) ?></span>
+                        <span class="dc-sub" title="وەسڵێک کە هێشتا ژمێریاری پەسەندی نەکردووە؛ لەم کۆیە و لە ماوەی قەرزدا نییە">پەسەندنەکراو: <?= number_format($debtor['unapproved']) ?></span>
                         <?php endif; ?>
                     </td>
                     <td class="cell-paid"><span class="amount-paid"><?= number_format($debtor['total_paid']) ?></span></td>
-                    <td><span class="amount-debt"><?= number_format($debtor['total_debt']) ?></span></td>
                     <td class="cell-type">
                         <div class="debt-type-cell">
                             <span class="debt-type-badge <?= $debtTypeClass ?>">

@@ -78,7 +78,7 @@ class Payment
                 (bool)$allowSent, $excludePaymentId, (bool)$allowDraft
             );
             if (empty($preview['success'])) {
-                return ['success' => false, 'message' => 'The payment cannot be fully allocated to the available invoice balances.'];
+                return ['success' => false, 'message' => 'ئەم بڕە لە قەرزی ماوەی وەسڵەکانی ئەم کەیسە زیاترە'];
             }
             foreach ($preview['allocations'] as $allocation) {
                 $requested[$allocation['invoice_id']] = $allocation['amount'];
@@ -245,7 +245,7 @@ class Payment
         $caseId = (int)($data['case_id'] ?? 0);
         $amount = round((float)($data['amount'] ?? 0), 2);
         if ($caseId <= 0 || $amount <= 0) {
-            return ['success' => false, 'message' => 'Payment amount must be greater than zero.'];
+            return ['success' => false, 'message' => 'بڕی پارە دەبێت لە سفر زیاتر بێت'];
         }
         $actorId = (int)($data['received_by'] ?? ($_SESSION['user_id'] ?? 0));
         $existing = $this->findIdempotent($data);
@@ -260,7 +260,7 @@ class Payment
         try {
             $invoiceIds = array_column($checked['allocations'], 'invoice_id');
             if (!$this->ledger->lockInvoicesForAllocation($caseId, $invoiceIds)) {
-                throw new Exception('One or more invoices are no longer available.');
+                throw new Exception('وەسڵێک لەم وەسڵانە گۆڕدراوە یان نەماوە — پەڕەکە نوێ بکەرەوە و دووبارە هەوڵبدەرەوە');
             }
             $checked = $this->ledger->validateAllocations($caseId, $amount, $checked['allocations'], true, true, null, $allowDraft);
             if (empty($checked['success'])) throw new Exception($checked['message']);
@@ -632,7 +632,7 @@ class Payment
         try {
             $invoiceIds = array_column($checked['allocations'], 'invoice_id');
             if (!$this->ledger->lockInvoicesForAllocation($caseId, $invoiceIds)) {
-                throw new Exception('One or more invoices are no longer available.');
+                throw new Exception('وەسڵێک لەم وەسڵانە گۆڕدراوە یان نەماوە — پەڕەکە نوێ بکەرەوە و دووبارە هەوڵبدەرەوە');
             }
             $row = $this->db->fetch('SELECT * FROM payments WHERE id=:id FOR UPDATE', ['id' => $paymentId]);
             if (!$row || $row['status'] !== 'pending') {
@@ -802,7 +802,7 @@ class Payment
         $id = (int)$id;
         $approvedBy = (int)$approvedBy;
         $paymentPreview = $this->db->fetch('SELECT * FROM payments WHERE id=:id', ['id' => $id]);
-        if (!$paymentPreview) return ['success' => false, 'message' => 'Payment not found.'];
+        if (!$paymentPreview) return ['success' => false, 'message' => 'پارەدانەکە نەدۆزرایەوە'];
         if ((float)($paymentPreview['discount_amount'] ?? 0) > 0) {
             return $this->approveDiscountPayment($paymentPreview, $approvedBy, $finalAmount, $note, $fromAdvance);
         }
@@ -813,10 +813,10 @@ class Payment
         $this->db->beginTransaction();
         try {
             if (!$this->ledger->lockInvoicesForAllocation((int)$paymentPreview['case_id'], array_keys($requestedPreview))) {
-                throw new Exception('One or more invoices are no longer available.');
+                throw new Exception('وەسڵێک لەم وەسڵانە گۆڕدراوە یان نەماوە — پەڕەکە نوێ بکەرەوە و دووبارە هەوڵبدەرەوە');
             }
             $payment = $this->db->fetch('SELECT * FROM payments WHERE id=:id FOR UPDATE', ['id' => $id]);
-            if (!$payment || $payment['status'] !== 'pending') throw new Exception('This payment request has already been decided.');
+            if (!$payment || $payment['status'] !== 'pending') throw new Exception('پێشتر بڕیار لەسەر ئەم داواکارییەی پارەدان دراوە');
             $requested = [];
             foreach ($this->db->fetchAll('SELECT invoice_id,allocated_amount FROM payment_allocations WHERE payment_id=:id FOR UPDATE', ['id' => $id]) as $allocation) {
                 $requested[(int)$allocation['invoice_id']] = (float)$allocation['allocated_amount'];
@@ -825,7 +825,7 @@ class Payment
             $liveIds = array_keys($requested);
             sort($previewIds, SORT_NUMERIC);
             sort($liveIds, SORT_NUMERIC);
-            if ($previewIds !== $liveIds) throw new Exception('Payment allocations changed; reload and try again.');
+            if ($previewIds !== $liveIds) throw new Exception('دابەشکردنی پارەکە گۆڕدراوە — پەڕەکە نوێ بکەرەوە و دووبارە هەوڵبدەرەوە');
             if ($finalAmount !== null) {
                 $finalAmount = round((float)$finalAmount, 2);
                 if (!is_finite($finalAmount) || $finalAmount <= 0) {
@@ -903,7 +903,7 @@ class Payment
             $reason = trim((string)$reason);
             if ($reason === '') throw new InvalidArgumentException('هۆکاری ڕەتکردنەوە پێویستە');
             $payment = $this->db->fetch('SELECT * FROM payments WHERE id=:id FOR UPDATE', ['id' => $id]);
-            if (!$payment || $payment['status'] !== 'pending') throw new Exception('Only a pending payment request can be rejected.');
+            if (!$payment || $payment['status'] !== 'pending') throw new Exception('تەنها داواکاری چاوەڕوان ڕەت دەکرێتەوە');
             $changes = ['status' => 'rejected', 'rejected_by' => $actor, 'notes' => $reason];
             $this->db->update('payments', $changes, 'id=:id', ['id' => $id]);
             AuditLog::logChange('payment_rejected', 'payments', $id, $payment, $changes, $actor);
@@ -941,7 +941,7 @@ class Payment
         $amount = round((float)($data['amount'] ?? 0), 2);
         $userId = (int)$userId;
         if ($caseId <= 0 || $amount <= 0) {
-            return ['success' => false, 'message' => 'Payment amount must be greater than zero.'];
+            return ['success' => false, 'message' => 'بڕی پارە دەبێت لە سفر زیاتر بێت'];
         }
         $existing = $this->findIdempotent($data);
         if ($existing) {
@@ -955,7 +955,7 @@ class Payment
         try {
             $invoiceIds = array_column($checked['allocations'], 'invoice_id');
             if (!$this->ledger->lockInvoicesForAllocation($caseId, $invoiceIds)) {
-                throw new Exception('One or more invoices are no longer available.');
+                throw new Exception('وەسڵێک لەم وەسڵانە گۆڕدراوە یان نەماوە — پەڕەکە نوێ بکەرەوە و دووبارە هەوڵبدەرەوە');
             }
             $this->approveAllocatedSentInvoices($checked['allocations'], $userId);
             $checked = $this->ledger->validateAllocations($caseId, $amount, $checked['allocations'], false, false);
@@ -1720,7 +1720,7 @@ class Payment
         $id = (int)$id;
         $actor = (int)($actorId ?? ($_SESSION['user_id'] ?? 0));
         $paymentPreview = $this->db->fetch('SELECT * FROM payments WHERE id=:id', ['id' => $id]);
-        if (!$paymentPreview) return ['success' => false, 'message' => 'Payment not found.'];
+        if (!$paymentPreview) return ['success' => false, 'message' => 'پارەدانەکە نەدۆزرایەوە'];
         $invoiceIds = array_column($this->db->fetchAll(
             'SELECT invoice_id FROM payment_allocations WHERE payment_id=:id ORDER BY invoice_id',
             ['id' => $id]
@@ -1731,10 +1731,10 @@ class Payment
                 (new PaymentDiscount())->lockCase((int)$paymentPreview['case_id']);
             }
             if ($invoiceIds && !$this->ledger->lockInvoicesForAllocation((int)$paymentPreview['case_id'], $invoiceIds)) {
-                throw new Exception('One or more invoices are no longer available.');
+                throw new Exception('وەسڵێک لەم وەسڵانە گۆڕدراوە یان نەماوە — پەڕەکە نوێ بکەرەوە و دووبارە هەوڵبدەرەوە');
             }
             $payment = $this->db->fetch('SELECT * FROM payments WHERE id=:id FOR UPDATE', ['id' => $id]);
-            if ($payment['status'] !== 'approved') throw new Exception('Only an approved payment can be reversed.');
+            if ($payment['status'] !== 'approved') throw new Exception('تەنها پارەدانی پەسەندکراو هەڵدەوەشێتەوە');
             (new PaymentDiscount())->reverse($payment, $actor);
             $changes = [
                 'status' => 'refunded', 'reversed_by' => $actor,

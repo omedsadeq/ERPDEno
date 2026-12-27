@@ -8,6 +8,7 @@ require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/Database.php';
 require_once __DIR__ . '/Settings.php';
 require_once __DIR__ . '/XrayManager.php';
+require_once __DIR__ . '/PatientDebt.php';
 
 class Patient {
     private $db;
@@ -104,19 +105,16 @@ class Patient {
      * Get patient by ID
      */
     public function getById($id) {
-        // total_debt (Task 15: repointed to the derived ledger — v_patient_
-        // financial_summary.case_balance is max(0, approved-paid) summed per
-        // case, never the stale patient_folders mirror) and COALESCE to 0
-        // so a patient with no folders reports 0, not NULL.
+        // total_debt is the patient's whole debt (PatientDebt), the number every
+        // other page says; 0, not NULL, for one with nothing.
         $sql = "SELECT p.*,
-                COALESCE(s.case_balance, 0) as total_debt,
                 COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_paid
                 FROM patients p
-                LEFT JOIN v_patient_financial_summary s ON s.patient_id = p.id
                 WHERE p.id = :id";
         $patient = $this->db->fetch($sql, ['id' => $id]);
 
         if ($patient) {
+            $patient['total_debt'] = PatientDebt::of((int)$id)['total'];
             $patient['medical_conditions'] = $this->getMedicalConditions($id);
         }
 
@@ -138,18 +136,13 @@ class Patient {
         $offset = ($page - 1) * $limit;
         $params = [];
 
-        // total_debt (Task 15: repointed) — case part from the derived ledger
-        // view, x-ray part already canonical (XrayManager::debtStatusSqlList,
-        // Task 5). Review fix (Finding 1): x-ray part now uses the
-        // remaining-balance expression, not the frozen final_amount, so a
-        // partially-collected x-ray debt is reflected correctly here too.
+        // total_debt and its parts come from PatientDebt, like every other page.
         $sql = "SELECT p.*,
                 (SELECT COUNT(*) FROM patient_folders pf WHERE pf.patient_id = p.id) as folder_count,
-                (COALESCE(s.case_balance, 0) +
-                 COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)) as total_debt,
+                COALESCE(pd.total_debt, 0) as total_debt, pd.case_debt, pd.xray_debt, pd.opening_debt, pd.credit_balance,
                 " . $this->searchRank($search, $params) . " as search_rank
                 FROM patients p
-                LEFT JOIN v_patient_financial_summary s ON s.patient_id = p.id
+                LEFT JOIN " . PatientDebt::tableSql() . " pd ON pd.patient_id = p.id
                 WHERE p.deleted_at IS NULL";
 
         // Search filter (best matches first — see searchRank)
@@ -171,18 +164,12 @@ class Patient {
             $params['date_to'] = $filters['date_to'];
         }
 
-        // Has debt filter (includes both folder debt and X-ray debt).
-        // Task 15: case part reads the joined ledger view's case_balance
-        // (never negative — GREATEST(0, approved-paid) per case, summed) so
-        // "has debt" agrees exactly with the same view every other reader now
-        // uses, instead of the stale patient_folders mirror.
+        // Has debt filter: exactly the patients whose total_debt is above 0.
         if (isset($filters['has_debt']) && $filters['has_debt'] !== '') {
             if ($filters['has_debt'] == '1') {
-                $sql .= " AND (COALESCE(s.case_balance, 0) > 0
-                          OR EXISTS (SELECT 1 FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")))";
+                $sql .= " AND pd.total_debt > 0";
             } else {
-                $sql .= " AND COALESCE(s.case_balance, 0) = 0
-                         AND NOT EXISTS (SELECT 1 FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . "))";
+                $sql .= " AND COALESCE(pd.total_debt, 0) = 0";
             }
         }
 
@@ -331,7 +318,7 @@ class Patient {
 
         $sql = "SELECT COUNT(*) as count FROM patients p";
         if ($needsFinancials) {
-            $sql .= " LEFT JOIN v_patient_financial_summary s ON s.patient_id = p.id";
+            $sql .= " LEFT JOIN " . PatientDebt::tableSql() . " pd ON pd.patient_id = p.id";
         }
         $sql .= " WHERE p.deleted_at IS NULL";
         $params = [];
@@ -355,15 +342,12 @@ class Patient {
             $params['date_to'] = $filters['date_to'];
         }
 
-        // Has debt filter (includes both folder debt and X-ray debt).
-        // Task 15: case part reads the joined ledger view — see getAll().
+        // Has debt filter — see getAll().
         if (isset($filters['has_debt']) && $filters['has_debt'] !== '') {
             if ($filters['has_debt'] == '1') {
-                $sql .= " AND (COALESCE(s.case_balance, 0) > 0
-                          OR EXISTS (SELECT 1 FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")))";
+                $sql .= " AND pd.total_debt > 0";
             } else {
-                $sql .= " AND COALESCE(s.case_balance, 0) = 0
-                         AND NOT EXISTS (SELECT 1 FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . "))";
+                $sql .= " AND COALESCE(pd.total_debt, 0) = 0";
             }
         }
 
@@ -443,9 +427,11 @@ class Patient {
      * Get patients with overdue installments
      */
     public function getWithOverdueInstallments() {
+        require_once __DIR__ . '/Installment.php';
+        $due = Installment::rowDueSql('is2');
         $sql = "SELECT p.*,
                 GROUP_CONCAT(DISTINCT is2.due_date ORDER BY is2.due_date) as overdue_dates,
-                SUM(is2.amount - is2.paid_amount) as overdue_amount
+                SUM({$due}) as overdue_amount
                 FROM patients p
                 INNER JOIN patient_folders pf ON p.id = pf.patient_id
                 INNER JOIN cases c ON pf.id = c.folder_id
@@ -454,7 +440,7 @@ class Patient {
                 -- Step 3 (Task 6): explicit status filter added — a pending plan has
                 -- no schedule rows yet so this was already safe, but 'cancelled'
                 -- plans can still carry stale schedule rows, so require 'active'.
-                WHERE ip.status = 'active' AND is2.status IN ('pending', 'partial') AND is2.due_date < CURDATE()
+                WHERE ip.status = 'active' AND {$due} > 0.009 AND is2.due_date < CURDATE()
                 GROUP BY p.id
                 ORDER BY overdue_amount DESC";
         return $this->db->fetchAll($sql);
@@ -528,9 +514,7 @@ class Patient {
         $sql = "SELECT SUM(paid_amount) as total FROM patient_folders WHERE patient_id = :id";
         $stats['total_paid'] = $this->db->fetch($sql, ['id' => $patientId])['total'] ?? 0;
 
-        // Total debt (Task 15: repointed to the derived ledger view)
-        $sql = "SELECT case_balance FROM v_patient_financial_summary WHERE patient_id = :id";
-        $stats['total_debt'] = $this->db->fetch($sql, ['id' => $patientId])['case_balance'] ?? 0;
+        $stats['total_debt'] = PatientDebt::of((int)$patientId)['total'];
 
         // Active cases
         $sql = "SELECT COUNT(*) as count FROM cases c
@@ -604,25 +588,14 @@ class Patient {
      * Get count of patients with debt
      */
     public function countPatientsWithDebt() {
-        // Task 15: repointed to the derived ledger view — case_balance is
-        // never negative (GREATEST(0, approved-paid) per case), so "at least
-        // one folder had positive debt" and "the patient's aggregate
-        // case_balance > 0" are equivalent.
-        $sql = "SELECT COUNT(*) as count
-                FROM v_patient_financial_summary
-                WHERE case_balance > 0";
-        return $this->db->fetch($sql)['count'];
+        return PatientDebt::totals()['patients'];
     }
 
     /**
      * Get total debt amount
      */
     public function getTotalDebtAmount() {
-        // Task 15: repointed to the derived ledger view.
-        $sql = "SELECT COALESCE(SUM(case_balance), 0) as total
-                FROM v_patient_financial_summary
-                WHERE case_balance > 0";
-        return $this->db->fetch($sql)['total'] ?? 0;
+        return PatientDebt::totals()['total'];
     }
 
     /**
@@ -787,19 +760,13 @@ class Patient {
         $offset = ($page - 1) * $limit;
         $params = ['doctor_id' => $doctorId];
 
-        // total_debt (Task 15: repointed) — doctor-scoped subquery over the
-        // derived ledger view, same join shape (cases -> patient_folders,
-        // filtered to this doctor's folders) as the legacy pf mirror sum it
-        // replaces.
+        // total_debt is PatientDebt's, limited to this doctor's own work.
         $sql = "SELECT DISTINCT p.*,
                 (SELECT COUNT(*) FROM patient_folders pf WHERE pf.patient_id = p.id AND pf.doctor_id = :doctor_id2) as folder_count,
-                (SELECT COALESCE(SUM(vcs.balance), 0)
-                 FROM cases cd
-                 INNER JOIN patient_folders pfd ON pfd.id = cd.folder_id
-                 INNER JOIN v_case_financial_summary vcs ON vcs.case_id = cd.id
-                 WHERE pfd.patient_id = p.id AND pfd.doctor_id = :doctor_id3) as total_debt,
+                COALESCE(pd.total_debt, 0) as total_debt, pd.case_debt, pd.xray_debt, pd.opening_debt, pd.credit_balance,
                 " . $this->searchRank($search, $params) . " as search_rank
                 FROM patients p
+                LEFT JOIN " . PatientDebt::tableSql((int)$doctorId) . " pd ON pd.patient_id = p.id
                 WHERE p.deleted_at IS NULL
                 AND (
                     EXISTS (SELECT 1 FROM patient_folders pf
@@ -808,7 +775,6 @@ class Patient {
                 )";
 
         $params['doctor_id2'] = $doctorId;
-        $params['doctor_id3'] = $doctorId;
         $params['doctor_id_reg'] = $doctorId;
 
         // Search filter (best matches first — see searchRank)
@@ -996,14 +962,8 @@ class Patient {
                 WHERE patient_id = :id AND doctor_id = :doctor_id";
         $stats['total_paid'] = $this->db->fetch($sql, ['id' => $patientId, 'doctor_id' => $doctorId])['total'];
 
-        // Total debt (from doctor's folders only — Task 15: repointed to the
-        // derived ledger view, same doctor-scoped join shape as getDoctorPatients())
-        $sql = "SELECT COALESCE(SUM(vcs.balance), 0) as total
-                FROM cases c
-                INNER JOIN patient_folders pf ON pf.id = c.folder_id
-                INNER JOIN v_case_financial_summary vcs ON vcs.case_id = c.id
-                WHERE pf.patient_id = :id AND pf.doctor_id = :doctor_id";
-        $stats['total_debt'] = $this->db->fetch($sql, ['id' => $patientId, 'doctor_id' => $doctorId])['total'];
+        // Total debt (this doctor's own work)
+        $stats['total_debt'] = PatientDebt::of((int)$patientId, (int)$doctorId)['total'];
 
         // Active cases (from doctor's folders only)
         $sql = "SELECT COUNT(*) as count FROM cases c
@@ -1047,18 +1007,10 @@ class Patient {
                 WHERE pf.doctor_id = :doctor_id AND c.status = 'open'";
         $stats['active_cases'] = $this->db->fetch($sql, ['doctor_id' => $doctorId])['count'];
 
-        // Patients with debt
-        $sql = "SELECT COUNT(DISTINCT pf.patient_id) as count FROM patient_folders pf
-                WHERE pf.doctor_id = :doctor_id
-                AND (pf.total_amount - pf.paid_amount - pf.discount_amount) > 0";
-        $stats['patients_with_debt'] = $this->db->fetch($sql, ['doctor_id' => $doctorId])['count'];
-
-        // Total debt amount
-        $sql = "SELECT COALESCE(SUM(pf.total_amount - pf.paid_amount - pf.discount_amount), 0) as total
-                FROM patient_folders pf
-                WHERE pf.doctor_id = :doctor_id
-                AND (pf.total_amount - pf.paid_amount - pf.discount_amount) > 0";
-        $stats['total_debt'] = $this->db->fetch($sql, ['doctor_id' => $doctorId])['total'];
+        // Patients with debt, and how much (this doctor's own work)
+        $debt = PatientDebt::totals((int)$doctorId);
+        $stats['patients_with_debt'] = $debt['patients'];
+        $stats['total_debt'] = $debt['total'];
 
         return $stats;
     }
@@ -1085,24 +1037,10 @@ class Patient {
             $params['date_to'] = $filters['date_to'];
         }
 
-        // Has debt filter (doctor-specific). Task 15: repointed to the derived
-        // ledger view, same doctor-scoped join shape as getDoctorPatients().
+        // Has debt filter: this doctor's own work, the number getDoctorPatients shows.
         if (isset($filters['has_debt']) && $filters['has_debt'] !== '' && $doctorId) {
-            if ($filters['has_debt'] == '1') {
-                $conditions .= " AND EXISTS (SELECT 1 FROM cases chd
-                                INNER JOIN patient_folders pfhd ON pfhd.id = chd.folder_id
-                                INNER JOIN v_case_financial_summary vcshd ON vcshd.case_id = chd.id
-                                WHERE pfhd.patient_id = p.id AND pfhd.doctor_id = :debt_doctor_id
-                                AND vcshd.balance > 0)";
-                $params['debt_doctor_id'] = $doctorId;
-            } else {
-                $conditions .= " AND NOT EXISTS (SELECT 1 FROM cases chd
-                                INNER JOIN patient_folders pfhd ON pfhd.id = chd.folder_id
-                                INNER JOIN v_case_financial_summary vcshd ON vcshd.case_id = chd.id
-                                WHERE pfhd.patient_id = p.id AND pfhd.doctor_id = :debt_doctor_id
-                                AND vcshd.balance > 0)";
-                $params['debt_doctor_id'] = $doctorId;
-            }
+            $conditions .= ' AND p.id ' . ($filters['has_debt'] == '1' ? 'IN' : 'NOT IN')
+                . ' (SELECT hd.patient_id FROM ' . PatientDebt::tableSql((int)$doctorId) . ' hd WHERE hd.total_debt > 0)';
         }
 
         // Has medical alerts filter

@@ -357,16 +357,16 @@ class AccountingLedger
         }
         $paymentAmount = round((float)$paymentAmount, 2);
         if (!$normalized || abs(array_sum($normalized) - $paymentAmount) > 0.009) {
-            return ['success' => false, 'message' => 'Allocated amounts must equal the payment total.'];
+            return ['success' => false, 'message' => 'کۆی بڕی سەر وەسڵەکان دەبێت یەکسان بێت بە بڕی پارەکە'];
         }
 
         $preview = $this->allocationCapacity((int)$caseId, array_keys($normalized), $reservePending, $allowSent, $excludePaymentId, $allowDraft);
         foreach ($normalized as $invoiceId => $amount) {
             if (!isset($preview[$invoiceId])) {
-                return ['success' => false, 'message' => 'An invoice is unavailable or belongs to another case.'];
+                return ['success' => false, 'message' => 'وەسڵێک بەردەست نییە یان هی کەیسێکی ترە'];
             }
             if ($amount > $preview[$invoiceId]['remaining'] + 0.009) {
-                return ['success' => false, 'message' => 'Allocation exceeds the remaining balance of ' . $preview[$invoiceId]['invoice_no'] . '.'];
+                return ['success' => false, 'message' => 'بڕەکە لە ماوەی وەسڵی ' . $preview[$invoiceId]['invoice_no'] . ' زیاترە (ماوە: ' . number_format($preview[$invoiceId]['remaining']) . ')'];
             }
         }
 

@@ -31,6 +31,354 @@ class Installment {
         return max(0, (float)($row['amount'] ?? 0));
     }
 
+    // ======================================
+    // قیست = قەرز: ONE FIGURE
+    // ======================================
+    //
+    // A plan is an agreement about WHEN a debt is paid; HOW MUCH is left is the
+    // receipt's own balance. Money may reach that receipt without passing
+    // through the plan (an ordinary قەبز, نەقدی لای دکتۆر, a discount, a price
+    // correction), so what is left on a plan is never more than what is left on
+    // its receipt (position()), and the instalments are lined up with it
+    // (syncPlan(), called after every money move by CaseManager::updateCaseTotals).
+
+    /** The note a booked down payment carries: how it is told from an instalment. */
+    private const DOWN_NOTE = 'پارەی پێشەکی - پلانی قیست';
+
+    /** What is left to pay on one installment_schedule row, whatever its status says. */
+    public static function rowDueSql(string $alias = 'isch'): string {
+        return "GREATEST(0, {$alias}.amount - COALESCE({$alias}.paid_amount, 0) - {$alias}.waived_amount)";
+    }
+
+    /** A day $months later: the 31st becomes the month's last day, never the 1st-3rd of the next. */
+    public static function monthsLater(string $date, int $months): string {
+        $d = new DateTime($date);
+        $day = (int)$d->format('j');
+        $d->modify('first day of this month')->modify('+' . $months . ' month');
+        return $d->format('Y-m-') . sprintf('%02d', min($day, (int)$d->format('t')));
+    }
+
+    /**
+     * What the plan's receipt (or, for a plan on the whole case, the case) says:
+     * ['net','received','due']. NULL when there is no sent or approved receipt to
+     * ask — then the plan's own terms are all there is.
+     */
+    private function owedFor(int $caseId, int $invoiceId = 0): ?array {
+        $row = $this->db->fetch(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(x.net),0) AS net, COALESCE(SUM(LEAST(x.net, x.got)),0) AS received,
+                    COALESCE(SUM(x.discount_amount),0) AS discount
+             FROM (
+                SELECT ci.discount_amount, GREATEST(0, ci.total_amount - ci.discount_amount) AS net,
+                       GREATEST(0, COALESCE(ci.draft_received_amount,0)) + GREATEST(0, COALESCE(ci.prior_paid_amount,0))
+                         + GREATEST(0, COALESCE(ci.advance_paid_amount,0))
+                         + COALESCE((SELECT SUM(pa.allocated_amount) FROM payment_allocations pa
+                                     JOIN payments p ON p.id = pa.payment_id AND p.status = 'approved'
+                                     WHERE pa.invoice_id = ci.id), 0) AS got
+                FROM case_invoices ci
+                WHERE " . ($invoiceId ? 'ci.id' : 'ci.case_id') . " = :id AND ci.accounting_status IN ('sent','approved')
+             ) x",
+            ['id' => $invoiceId ?: $caseId]
+        );
+        if (!(int)$row['n']) {
+            return null;
+        }
+        $net = (float)$row['net'];
+        if (!$invoiceId) {
+            // Work of the case that is on no receipt yet belongs to a whole-case plan too.
+            $case = $this->db->fetch('SELECT total_amount FROM cases WHERE id = ?', [$caseId]);
+            $net = max($net, (float)($case['total_amount'] ?? 0) - (float)$row['discount']);
+        }
+        $received = min($net, (float)$row['received']);
+        $due = round($net - $received, 2);
+        // Less than a dinar left over is no debt (PatientDebt::SMALLEST), so it keeps no plan open.
+        return ['net' => round($net, 2), 'received' => round($received, 2), 'due' => $due < 1 ? 0.0 : $due];
+    }
+
+    /**
+     * Where a plan stands: what is left on it, the money that covered it, and
+     * what nobody has to pay any more (waived).
+     */
+    private function position(array $plan): array {
+        $planId = (int)$plan['id'];
+        $invoiceId = (int)($plan['invoice_id'] ?? 0);
+        $down = (float)$plan['down_payment'];
+        $target = max(0, (float)$plan['total_amount'] - $down);
+
+        // Money collected through the plan itself.
+        $events = $this->db->fetchAll(
+            "SELECT ip.amount, COALESCE(p.payment_date, ip.paid_at) AS at
+             FROM installment_payments ip LEFT JOIN payments p ON p.id = ip.payment_id
+             WHERE ip.plan_id = ? AND (ip.payment_id IS NULL OR p.status = 'approved')",
+            [$planId]
+        );
+        $collected = array_sum(array_map(static fn($e) => (float)$e['amount'], $events));
+        $left = max(0, $target - $collected);
+
+        $running = in_array($plan['status'], ['active', 'completed'], true);
+        $owed = $running ? $this->owedFor((int)$plan['case_id'], $invoiceId) : null;
+        $money = min($target, $collected);
+        if ($owed !== null && $owed['due'] < $left - 0.009) {
+            $left = $owed['due'];
+            // The receipt was paid past the plan: by ordinary receipts since the plan
+            // began (the down payment is not an instalment) …
+            $since = $plan['approved_at'] ?: $plan['created_at'];
+            $others = $this->db->fetchAll(
+                "SELECT p.id, SUM(pa.allocated_amount) AS amount, p.payment_date AS at
+                 FROM payment_allocations pa
+                 JOIN payments p ON p.id = pa.payment_id AND p.status = 'approved'
+                 JOIN case_invoices ci ON ci.id = pa.invoice_id
+                 WHERE " . ($invoiceId ? 'ci.id' : 'ci.case_id') . " = :id AND p.created_at >= :since
+                   AND COALESCE(p.notes,'') <> :down
+                   AND NOT EXISTS (SELECT 1 FROM installment_payments x WHERE x.payment_id = p.id)
+                 GROUP BY p.id, p.payment_date",
+                ['id' => $invoiceId ?: (int)$plan['case_id'], 'since' => $since, 'down' => self::DOWN_NOTE]
+            );
+            // … or on the receipt itself, above the down payment the plan counted.
+            $bundled = $this->bundledInvoiceReceived($invoiceId);
+            if ($bundled > $down + 0.009 && (float)$plan['total_amount'] > $owed['net'] - $bundled + 0.009) {
+                $others[] = ['amount' => $bundled - $down, 'at' => $since];
+            }
+            $events = array_merge($events, $others);
+            $money = min($target - $left, array_sum(array_map(static fn($e) => (float)$e['amount'], $events)));
+        }
+        usort($events, static fn($a, $b) => strcmp((string)$a['at'], (string)$b['at']));
+
+        return [
+            'target' => $target, 'collected' => $collected, 'money' => round($money, 2), 'left' => round($left, 2),
+            'waived' => round(max(0, $target - $left - $money), 2), 'credit' => max(0, $collected - $target),
+            'events' => $events, 'owed' => $owed,
+        ];
+    }
+
+    /**
+     * The schedule as it stands now. Money fills it from the first instalment;
+     * what is waived comes off the last ones, so the next one due stays as agreed.
+     * Adds to each row: dynamic_paid, dynamic_waived, dynamic_remaining,
+     * dynamic_status, dynamic_paid_date, is_overdue.
+     */
+    private function layout(array $plan, array $pos): array {
+        $rows = $this->db->fetchAll(
+            'SELECT * FROM installment_schedule WHERE plan_id = :plan_id ORDER BY due_date ASC, installment_number ASC',
+            ['plan_id' => (int)$plan['id']]
+        );
+        $today = date('Y-m-d');
+        $money = $pos['money'];
+        foreach ($rows as &$row) {
+            $row['dynamic_paid'] = round(min($money, (float)$row['amount']), 2);
+            $money = round($money - $row['dynamic_paid'], 2);
+        }
+        unset($row);
+
+        $waive = max(0, array_sum(array_map(static fn($r) => (float)$r['amount'], $rows)) - $pos['money'] - $pos['left']);
+        for ($i = count($rows) - 1; $i >= 0; $i--) {
+            $rows[$i]['dynamic_waived'] = round(min($waive, (float)$rows[$i]['amount'] - $rows[$i]['dynamic_paid']), 2);
+            $waive = round($waive - $rows[$i]['dynamic_waived'], 2);
+        }
+
+        $filled = 0.0; // money used up to and including this row
+        foreach ($rows as &$row) {
+            $paid = $row['dynamic_paid'];
+            $due = max(0, round((float)$row['amount'] - $paid - $row['dynamic_waived'], 2));
+            $filled += $paid;
+            $row['dynamic_remaining'] = $due;
+            $row['dynamic_status'] = $due <= 0.009
+                ? ($paid > 0.009 ? 'paid' : 'skipped')
+                : ($paid > 0.009 ? 'partial' : ($row['due_date'] < $today ? 'overdue' : 'pending'));
+            $row['is_overdue'] = $due > 0.009 && $row['due_date'] < $today;
+            // The day the money that finished this instalment came in.
+            $row['dynamic_paid_date'] = null;
+            if ($row['dynamic_status'] === 'paid') {
+                $sum = 0.0;
+                foreach ($pos['events'] as $event) {
+                    $sum += (float)$event['amount'];
+                    if ($sum >= $filled - 0.009) {
+                        $row['dynamic_paid_date'] = substr((string)$event['at'], 0, 10);
+                        break;
+                    }
+                }
+            }
+        }
+        unset($row);
+        return $rows;
+    }
+
+    /**
+     * Write the plan's and its instalments' figures where they differ from what is
+     * true now. No money moves and nothing is deleted: `amount` (what was agreed)
+     * stays, only paid / waived / status / date follow. Returns whether anything changed.
+     */
+    public function syncPlan(int $planId): bool {
+        $plan = $this->getPlanById($planId);
+        if (!$plan || !in_array($plan['status'], ['active', 'completed'], true)) {
+            return false;
+        }
+        $pos = $this->position($plan);
+        // A finished plan opens again only when its own receipt is owed money
+        // again. One on the whole case has no receipt of its own: new work on the
+        // case is a new debt, not the old plan, so only taken-back money opens it.
+        if ($plan['status'] === 'completed' && empty($plan['invoice_id'])
+            && $pos['money'] >= min($pos['target'], (float)$plan['total_paid']) - 0.009) {
+            return false;
+        }
+
+        $before = [];
+        $changed = false;
+        foreach ($this->layout($plan, $pos) as $row) {
+            $new = [
+                'paid_amount' => $row['dynamic_paid'],
+                'waived_amount' => $row['dynamic_waived'],
+                'status' => $row['dynamic_status'],
+                'paid_date' => $row['dynamic_paid_date'],
+            ];
+            if (abs((float)$row['paid_amount'] - $new['paid_amount']) > 0.004 || abs((float)$row['waived_amount'] - $new['waived_amount']) > 0.004
+                || $row['status'] !== $new['status'] || $row['paid_date'] !== $new['paid_date']) {
+                $this->db->update('installment_schedule', $new, 'id = :id', ['id' => (int)$row['id']]);
+                $before[] = array_intersect_key($row, ['id' => 1] + $new);
+                $changed = true;
+            }
+        }
+
+        $new = [
+            'total_paid' => $pos['money'],
+            'credit_balance' => $pos['credit'],
+            'status' => $pos['left'] <= 0.009 ? 'completed' : 'active',
+        ];
+        $planChanged = abs((float)$plan['total_paid'] - $new['total_paid']) > 0.004
+            || abs((float)$plan['credit_balance'] - $new['credit_balance']) > 0.004 || $plan['status'] !== $new['status'];
+        if ($planChanged || empty($plan['synced_at'])) {
+            $this->db->update('installment_plans', $new + ['synced_at' => date('Y-m-d H:i:s')], 'id = :id', ['id' => $planId]);
+        }
+        // What an old plan said before it was lined up for the first time.
+        if (empty($plan['synced_at']) && $before) {
+            AuditLog::log('installment_plan_synced', 'installment_plans', $planId,
+                ['total_paid' => $plan['total_paid'], 'status' => $plan['status'], 'schedule' => $before],
+                $new + ['left' => $pos['left'], 'waived' => $pos['waived']]);
+        }
+        return $changed || $planChanged;
+    }
+
+    /** Line up a case's running plans after money on the case moved. */
+    public function syncCase(int $caseId): void {
+        foreach ($this->db->fetchAll(
+            "SELECT id FROM installment_plans WHERE case_id = ? AND status IN ('active','completed') ORDER BY id",
+            [$caseId]
+        ) as $plan) {
+            $this->syncPlan((int)$plan['id']);
+        }
+    }
+
+    /** Plans made before syncPlan() existed: line each up once, the first time a page needs them. */
+    public function refreshStale(): void {
+        foreach ($this->db->fetchAll(
+            "SELECT id FROM installment_plans WHERE status IN ('active','completed') AND synced_at IS NULL ORDER BY id LIMIT 200"
+        ) as $plan) {
+            try {
+                $this->db->beginTransaction();
+                $this->db->fetch('SELECT id FROM installment_plans WHERE id = ? FOR UPDATE', [(int)$plan['id']]);
+                $this->syncPlan((int)$plan['id']);
+                $this->db->commit();
+            } catch (Throwable $e) {
+                $this->db->rollback();
+                error_log('Installment::refreshStale #' . $plan['id'] . ': ' . $e->getMessage());
+            }
+        }
+    }
+
+    /**
+     * Terms that agree with what is owed. Returns [total, down payment, whether
+     * that down payment is NEW money to book].
+     *
+     *   total ≤ what is left  → the plan is about the rest of the debt; a down
+     *                           payment on it is money being paid now.
+     *   total > what is left  → the total counts what was already received, so the
+     *                           down payment is part of that and is not booked again.
+     *
+     * Terms that would leave more on instalments than the patient owes are put
+     * right ($auto: a doctor's proposal nobody changed) or refused with the right
+     * number.
+     */
+    private function fitTerms(int $caseId, int $invoiceId, float $total, float $down, bool $auto): array {
+        $owed = $this->owedFor($caseId, $invoiceId);
+        if ($owed === null) {
+            return [$total, $down, $down > 0.009];
+        }
+        ['net' => $net, 'received' => $received, 'due' => $due] = $owed;
+        if ($due <= 0.009) {
+            throw new RuntimeException('هەموو پارەکە دراوە و هیچ قەرزێک نەماوە، بۆیە پلانی قیستی ناوێت');
+        }
+        if ($total <= $due + 0.009) {
+            return [$total, $down, $down > 0.009];
+        }
+        if ($total - $down <= $due + 0.009 && $down <= $received + 0.009) {
+            return [$total, $down, false];
+        }
+        if ($auto) {
+            return [$net, $received, false];
+        }
+        throw new InvalidArgumentException($down > $received + 0.009
+            ? 'پارەی پێشەکی ناتوانێت لە بڕی وەرگیراوی ناو وەسڵ زیاتر بێت (وەرگیراو: ' . number_format($received) . '). بۆ وەرگرتنی پێشەکی نوێ، کۆی پلان بکە بە قەرزی ماوە: ' . number_format($due)
+            : 'قەرزی ماوە تەنها ' . number_format($due) . 'ـە، بەڵام ئەم پلانە ' . number_format($total - $down)
+                . ' دەخاتە سەر قیست. کۆی پلان بکە بە ' . number_format($due) . '، یان پێشەکی بکە بە ' . number_format($received));
+    }
+
+    /**
+     * READ-ONLY: the terms a waiting plan should be approved with, for the
+     * Approval Center's form. 'changed' says they differ from what was proposed
+     * (money came in, or a discount was given, while the plan waited).
+     */
+    public function suggestTerms(int $planId): ?array {
+        $plan = $this->getPlanById($planId);
+        if (!$plan || $plan['status'] !== 'pending') {
+            return null;
+        }
+        $total = (float)$plan['total_amount'];
+        $down = min((float)$plan['proposed_down_payment'], $total);
+        $owed = $this->owedFor((int)$plan['case_id'], (int)($plan['invoice_id'] ?? 0));
+        $out = ['total_amount' => $total, 'down_payment' => $down, 'due' => $owed['due'] ?? null,
+                'received' => $owed['received'] ?? null, 'changed' => false, 'settled' => false];
+        if ($owed === null) {
+            return $out;
+        }
+        if ($owed['due'] <= 0.009) {
+            return ['settled' => true] + $out;
+        }
+        [$fitTotal, $fitDown] = $this->fitTerms((int)$plan['case_id'], (int)($plan['invoice_id'] ?? 0), $total, $down, true);
+        return ['total_amount' => $fitTotal, 'down_payment' => $fitDown,
+                'changed' => abs($fitTotal - $total) > 0.009 || abs($fitDown - $down) > 0.009] + $out;
+    }
+
+    /**
+     * The receipt was approved, and the doctor sent it «بە قیست» with a plan: the
+     * plan starts with it, so nobody has to remember a second approval. Only what
+     * the receipt already says is used — a down payment that would need new money
+     * is left for the accountant. Returns the plan id, or null.
+     */
+    public function activateWithInvoice(int $invoiceId, ?int $actorId): ?int {
+        try {
+            $plan = $this->db->fetch(
+                "SELECT ip.id, ip.total_amount, ip.proposed_down_payment FROM installment_plans ip
+                 JOIN case_invoices ci ON ci.id = ip.invoice_id AND ci.case_id = ip.case_id
+                 WHERE ip.invoice_id = ? AND ip.status = 'pending'
+                   AND ci.accounting_status = 'approved' AND ci.payment_intent = 'installment'
+                 ORDER BY ip.id DESC LIMIT 1",
+                [$invoiceId]
+            );
+            if (!$plan) {
+                return null;
+            }
+            $terms = $this->suggestTerms((int)$plan['id']);
+            if (!$terms || $terms['settled'] || ($terms['down_payment'] > 0.009 && $terms['total_amount'] <= $terms['due'] + 0.009)) {
+                return null;
+            }
+            $this->activatePlan((int)$plan['id'], [], $actorId);
+            return (int)$plan['id'];
+        } catch (Throwable $e) {
+            // The receipt is approved either way; the plan just stays in the waiting list.
+            error_log('Installment::activateWithInvoice #' . $invoiceId . ': ' . $e->getMessage());
+            return null;
+        }
+    }
+
     /**
      * Create installment plan
      */
@@ -52,7 +400,10 @@ class Installment {
                 return ['success' => false, 'message' => 'ئەم کەیسە پێشتر پلانی قیستی چالاک یان چاوەڕوانی هەیە'];
             }
 
+            $invoiceId = !empty($data['invoice_id']) ? (int)$data['invoice_id'] : 0;
+
             $this->db->beginTransaction();
+            [$totalAmount, $downPayment, $bookDown] = $this->fitTerms((int)$data['case_id'], $invoiceId, $totalAmount, $downPayment, false);
 
             // Calculate installment amount
             $remainingAmount = max(0, $totalAmount - $downPayment);
@@ -84,15 +435,8 @@ class Installment {
             // Create schedule (shared with activatePlan() — see buildSchedule()).
             $this->buildSchedule($planId, $totalAmount, $downPayment, $numberOfInstallments, $data['start_date']);
 
-            // A down payment already written on a linked treatment invoice is
-            // part of that invoice bundle; do not duplicate it in payments.
-            $invoiceId = !empty($data['invoice_id']) ? (int)$data['invoice_id'] : 0;
-            $bundledDown = $this->bundledInvoiceReceived($invoiceId);
-            if ($invoiceId && $bundledDown > 0.009 && $downPayment > $bundledDown + 0.009) {
-                $this->db->rollback();
-                return ['success' => false, 'message' => 'پارەی پێشەکی ناتوانێت لە بڕی وەرگیراوی ناو وەسڵ زیاتر بێت'];
-            }
-            if ($downPayment > 0 && (!$invoiceId || $bundledDown <= 0.009)) {
+            // A down payment the receipt already holds is not paid a second time (fitTerms).
+            if ($bookDown) {
                 require_once __DIR__ . '/Payment.php';
                 $payment = new Payment();
                 $downResult = $payment->directPayment([
@@ -101,7 +445,7 @@ class Installment {
                     'payment_type' => PAYMENT_INSTALLMENT,
                     'amount' => $downPayment,
                     'payment_method' => 'cash',
-                    'notes' => 'پارەی پێشەکی - پلانی قیست'
+                    'notes' => self::DOWN_NOTE
                 ], $data['created_by']);
                 if (empty($downResult['success'])) {
                     $this->db->rollback();
@@ -109,6 +453,7 @@ class Installment {
                 }
             }
 
+            $this->syncPlan((int)$planId);
             $this->db->commit();
 
             // Notify admins + accountants about the new plan (fail-soft)
@@ -161,11 +506,7 @@ class Installment {
             $installmentAmount = floor($remainingAmount / $numberOfInstallments);
         }
 
-        $start = new DateTime($startDate);
         for ($i = 1; $i <= $numberOfInstallments; $i++) {
-            $dueDate = clone $start;
-            $dueDate->modify('+' . $i . ' month');
-
             // Last installment might have different amount
             $amount = ($i == $numberOfInstallments)
                 ? $remainingAmount - ($installmentAmount * ($numberOfInstallments - 1))
@@ -174,7 +515,7 @@ class Installment {
             $this->db->insert('installment_schedule', [
                 'plan_id' => $planId,
                 'installment_number' => $i,
-                'due_date' => $dueDate->format('Y-m-d'),
+                'due_date' => self::monthsLater($startDate, $i),
                 'amount' => $amount,
                 'status' => 'pending'
             ]);
@@ -275,7 +616,7 @@ class Installment {
      *              recomputed (createPlan's formula) so the stored value
      *              never drifts from the schedule buildSchedule() writes.
      */
-    public function activatePlan(int $planId, array $edits, int $accountantUserId): array {
+    public function activatePlan(int $planId, array $edits, ?int $accountantUserId): array {
         $this->db->beginTransaction();
         try {
             $plan = $this->db->fetch("SELECT * FROM installment_plans WHERE id = ? FOR UPDATE", [$planId]);
@@ -297,6 +638,13 @@ class Installment {
             if ($totalAmount <= 0) {
                 throw new InvalidArgumentException('کۆی پلانی قیست دەبێت گەورەتر بێت لە سفر');
             }
+
+            // Money may have come in while the proposal waited. Terms nobody touched
+            // are lined up with the debt; terms the accountant typed are checked.
+            $invoiceId = !empty($plan['invoice_id']) ? (int)$plan['invoice_id'] : 0;
+            $untouched = abs($totalAmount - (float)$plan['total_amount']) < 0.01
+                && abs($downPayment - min((float)$plan['proposed_down_payment'], (float)$plan['total_amount'])) < 0.01;
+            [$totalAmount, $downPayment, $bookDown] = $this->fitTerms((int)$plan['case_id'], $invoiceId, $totalAmount, $downPayment, $untouched);
 
             // Same ceil-then-floor-fallback formula as createPlan(); the loop
             // in buildSchedule() below recomputes the identical value.
@@ -326,15 +674,8 @@ class Installment {
 
             $this->buildSchedule($planId, $totalAmount, $downPayment, $numberOfInstallments, $startDate);
 
-            // For a linked treatment invoice the declared received amount is
-            // already inside the invoice bundle. Only legacy case-wide plans
-            // create a separate payment row for their down payment.
-            $invoiceId = !empty($plan['invoice_id']) ? (int)$plan['invoice_id'] : 0;
-            $bundledDown = $this->bundledInvoiceReceived($invoiceId);
-            if ($invoiceId && $bundledDown > 0.009 && $downPayment > $bundledDown + 0.009) {
-                throw new Exception('پارەی پێشەکی ناتوانێت لە بڕی وەرگیراوی ناو وەسڵ زیاتر بێت');
-            }
-            if ($downPayment > 0 && (!$invoiceId || $bundledDown <= 0.009)) {
+            // A down payment the receipt already holds is not paid a second time (fitTerms).
+            if ($bookDown) {
                 require_once __DIR__ . '/Payment.php';
                 $payment = new Payment();
                 $downResult = $payment->directPayment([
@@ -343,13 +684,14 @@ class Installment {
                     'payment_type' => PAYMENT_INSTALLMENT,
                     'amount' => $downPayment,
                     'payment_method' => 'cash',
-                    'notes' => 'پارەی پێشەکی - پلانی قیست'
+                    'notes' => self::DOWN_NOTE
                 ], $accountantUserId);
                 if (empty($downResult['success'])) {
                     throw new Exception('تۆمارکردنی پێشەکی سەرنەکەوت: ' . ($downResult['message'] ?? ''));
                 }
             }
 
+            $this->syncPlan($planId);
             AuditLog::log('installment_plan_activated', 'installment_plans', $planId, $plan, $updateData, $accountantUserId);
 
             $this->db->commit();
@@ -384,12 +726,7 @@ class Installment {
         if (!$plan) {
             return ['paid_so_far' => 0.0, 'down_payment_max' => null];
         }
-        $collected = (float)($this->db->fetch(
-            "SELECT COALESCE(SUM(CASE WHEN ip.payment_id IS NULL OR p.status='approved' THEN ip.amount ELSE 0 END), 0) AS t
-             FROM installment_payments ip LEFT JOIN payments p ON p.id = ip.payment_id
-             WHERE ip.plan_id = :plan",
-            ['plan' => $planId]
-        )['t'] ?? 0);
+        $collected = $this->position($plan)['money'];
         $invoiceId = !empty($plan['invoice_id']) ? (int)$plan['invoice_id'] : 0;
         $bundled = $this->bundledInvoiceReceived($invoiceId);
         return [
@@ -468,12 +805,14 @@ class Installment {
                 }
             }
 
-            $collected = (float)($this->db->fetch(
-                "SELECT COALESCE(SUM(CASE WHEN ip.payment_id IS NULL OR p.status='approved' THEN ip.amount ELSE 0 END), 0) AS t
-                 FROM installment_payments ip LEFT JOIN payments p ON p.id = ip.payment_id
-                 WHERE ip.plan_id = :plan",
-                ['plan' => $planId]
-            )['t'] ?? 0);
+            $pos = $this->position($plan);
+            $collected = $pos['money'];
+            // The new terms may not put more on instalments than the receipt is still owed.
+            $after = $total - $down - $collected;
+            if ($pos['owed'] !== null && $after > $pos['owed']['due'] + 0.009 && $after > $pos['left'] + $pos['waived'] + 0.009) {
+                throw new InvalidArgumentException('قەرزی ماوە تەنها ' . number_format($pos['owed']['due']) . 'ـە — کۆی پلان ناتوانێت لە '
+                    . number_format($down + $collected + $pos['owed']['due']) . ' زیاتر بێت');
+            }
             if ($down + $collected > $total + 0.009) {
                 throw new InvalidArgumentException('کۆی نوێی پلان لە پارەی دراو کەمترە (' . number_format($down + $collected) . ')');
             }
@@ -616,15 +955,16 @@ class Installment {
      * (installments.php, cases/view.php) only ever read $result['success'] /
      * $result['message'], which makeFlexiblePayment() still returns.
      */
-    public function payInstallment($scheduleId, $amount, $userId) {
+    public function payInstallment($scheduleId, $amount, $userId, $method = 'cash', $notes = '') {
         $schedule = $this->getScheduleById($scheduleId);
         if (!$schedule) {
             return ['success' => false, 'message' => 'قیست نەدۆزرایەوە'];
         }
+        $notes = trim((string)$notes);
         return $this->makeFlexiblePayment($schedule['plan_id'], [
             'amount' => $amount,
-            'payment_method' => 'cash',
-            'notes' => 'قیستی ژمارە ' . $schedule['installment_number']
+            'payment_method' => $method,
+            'notes' => 'قیستی ژمارە ' . $schedule['installment_number'] . ($notes !== '' ? ' - ' . $notes : '')
         ], $userId);
     }
 
@@ -636,140 +976,53 @@ class Installment {
         return $this->db->fetch($sql, ['id' => $id]);
     }
 
-    /**
-     * Check and update plan completion
-     */
-    private function checkPlanCompletion($planId) {
-        $sql = "SELECT COUNT(*) as pending FROM installment_schedule
-                WHERE plan_id = :plan_id AND status IN ('pending', 'partial', 'overdue')";
-        $result = $this->db->fetch($sql, ['plan_id' => $planId]);
-
-        if ($result['pending'] == 0) {
-            $this->db->update('installment_plans', ['status' => 'completed'], 'id = :id', ['id' => $planId]);
-        }
-    }
-
-    /**
-     * Get overdue installments
-     * @param int|null $doctorId Filter by doctor (null = all doctors for admin)
-     */
-    public function getOverdue($doctorId = null) {
-        $sql = "SELECT is2.*, ip.case_id, c.case_number,
-                p.full_name as patient_name, p.phone as patient_phone,
+    /** The rows both lists below are made of: a running plan's instalments with something left. */
+    private function dueRows(string $when, array $params, $doctorId): array {
+        $due = self::rowDueSql('is2');
+        $sql = "SELECT is2.*, {$due} AS due_left, ip.case_id, c.case_number, p.id AS patient_id,
+                p.full_name as patient_name, p.phone as patient_phone, p.patient_code,
                 u.full_name as doctor_name, pf.doctor_id
                 FROM installment_schedule is2
-                INNER JOIN installment_plans ip ON is2.plan_id = ip.id
+                INNER JOIN installment_plans ip ON is2.plan_id = ip.id AND ip.status = 'active'
                 LEFT JOIN cases c ON ip.case_id = c.id
                 LEFT JOIN patient_folders pf ON c.folder_id = pf.id
                 LEFT JOIN patients p ON pf.patient_id = p.id
                 LEFT JOIN users u ON pf.doctor_id = u.id
-                WHERE is2.status IN ('pending', 'partial')
-                AND is2.due_date < CURDATE()";
-
-        $params = [];
+                WHERE {$due} > 0.009 AND {$when}";
         if ($doctorId) {
             $sql .= " AND pf.doctor_id = :doctor_id";
             $params['doctor_id'] = $doctorId;
         }
-
-        $sql .= " ORDER BY is2.due_date";
-        return $this->db->fetchAll($sql, $params);
+        return $this->db->fetchAll($sql . " ORDER BY is2.due_date, is2.id", $params);
     }
 
     /**
-     * Get upcoming installments
+     * Get overdue installments: every one whose day passed with something left,
+     * whether its status says pending, partial or overdue. `due_left` is what is
+     * still to pay on it.
+     * @param int|null $doctorId Filter by doctor (null = all doctors for admin)
+     */
+    public function getOverdue($doctorId = null) {
+        return $this->dueRows('is2.due_date < CURDATE()', [], $doctorId);
+    }
+
+    /**
+     * Get upcoming installments (with something left on them; see due_left)
      * @param int $days Number of days to look ahead
      * @param int|null $doctorId Filter by doctor (null = all doctors for admin)
      */
     public function getUpcoming($days = 7, $doctorId = null) {
-        $sql = "SELECT is2.*, ip.case_id, c.case_number,
-                p.full_name as patient_name, p.phone as patient_phone,
-                u.full_name as doctor_name, pf.doctor_id
-                FROM installment_schedule is2
-                INNER JOIN installment_plans ip ON is2.plan_id = ip.id
-                LEFT JOIN cases c ON ip.case_id = c.id
-                LEFT JOIN patient_folders pf ON c.folder_id = pf.id
-                LEFT JOIN patients p ON pf.patient_id = p.id
-                LEFT JOIN users u ON pf.doctor_id = u.id
-                WHERE is2.status = 'pending'
-                AND is2.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL :days DAY)";
-
-        $params = ['days' => $days];
-        if ($doctorId) {
-            $sql .= " AND pf.doctor_id = :doctor_id";
-            $params['doctor_id'] = $doctorId;
-        }
-
-        $sql .= " ORDER BY is2.due_date";
-        return $this->db->fetchAll($sql, $params);
-    }
-
-    /**
-     * Recalculate pending installment schedule amounts after a discount is applied to the case.
-     * Only pending/overdue (unpaid) schedule rows are updated; paid rows stay unchanged.
-     */
-    public function recalculateAfterDiscount($planId, $newRemainingAmount) {
-        try {
-            $this->db->beginTransaction();
-
-            // Get pending/overdue schedule rows ordered by installment number
-            $pendingRows = $this->db->fetchAll(
-                "SELECT id FROM installment_schedule
-                 WHERE plan_id = :plan_id AND status IN ('pending', 'overdue')
-                 ORDER BY installment_number ASC",
-                ['plan_id' => $planId]
-            );
-
-            $count = count($pendingRows);
-            if ($count === 0) {
-                $this->db->rollback();
-                return ['success' => false, 'message' => 'No pending installments to update'];
-            }
-
-            // Distribute evenly; last row absorbs rounding remainder
-            $perMonth = (int) ceil($newRemainingAmount / $count);
-            $assigned = 0;
-
-            foreach ($pendingRows as $i => $row) {
-                $isLast  = ($i === $count - 1);
-                $amount  = $isLast ? ($newRemainingAmount - $assigned) : $perMonth;
-                if ($amount < 0) $amount = 0;
-
-                $this->db->update(
-                    'installment_schedule',
-                    ['amount' => $amount],
-                    'id = :id',
-                    ['id' => $row['id']]
-                );
-                $assigned += $amount;
-            }
-
-            // Also update the plan summary columns
-            $this->db->update(
-                'installment_plans',
-                [
-                    'remaining_amount'   => $newRemainingAmount,
-                    'installment_amount' => $perMonth,
-                ],
-                'id = :id',
-                ['id' => $planId]
-            );
-
-            $this->db->commit();
-            return ['success' => true, 'updated_rows' => $count, 'new_per_month' => $perMonth];
-        } catch (Exception $e) {
-            $this->db->rollback();
-            return ['success' => false, 'message' => $e->getMessage()];
-        }
+        return $this->dueRows('is2.due_date BETWEEN CURDATE() AND DATE_ADD(CURDATE(), INTERVAL :days DAY)', ['days' => (int)$days], $doctorId);
     }
 
     /**
      * Update overdue status (run daily via cron)
      */
     public function updateOverdueStatus() {
-        $sql = "UPDATE installment_schedule
-                SET status = 'overdue'
-                WHERE status = 'pending' AND due_date < CURDATE()";
+        $sql = "UPDATE installment_schedule isch
+                JOIN installment_plans ip ON ip.id = isch.plan_id AND ip.status = 'active'
+                SET isch.status = 'overdue'
+                WHERE isch.status = 'pending' AND isch.due_date < CURDATE() AND " . self::rowDueSql('isch') . " > 0.009";
         return $this->db->query($sql);
     }
 
@@ -782,10 +1035,13 @@ class Installment {
      */
     public function getActivePlans($page = 1, $limit = ITEMS_PER_PAGE, $doctorId = null) {
         $offset = ($page - 1) * $limit;
-        $sql = "SELECT ip.*, c.case_number, p.full_name as patient_name, p.phone as patient_phone,
-                u.full_name as doctor_name, pf.doctor_id,
+        $sql = "SELECT ip.*, c.case_number, p.full_name as patient_name, p.phone as patient_phone, p.patient_code,
+                u.full_name as doctor_name, pf.doctor_id, p.id AS patient_id,
                 (SELECT COUNT(*) FROM installment_schedule is2 WHERE is2.plan_id = ip.id AND is2.status = 'paid') as paid_count,
-                (SELECT SUM(paid_amount) FROM installment_schedule is2 WHERE is2.plan_id = ip.id) as total_paid
+                (SELECT SUM(paid_amount) FROM installment_schedule is2 WHERE is2.plan_id = ip.id) as total_paid,
+                (SELECT SUM(" . self::rowDueSql('is2') . ") FROM installment_schedule is2 WHERE is2.plan_id = ip.id) as total_left,
+                (SELECT SUM(is2.waived_amount) FROM installment_schedule is2 WHERE is2.plan_id = ip.id) as total_waived,
+                (SELECT MIN(is2.due_date) FROM installment_schedule is2 WHERE is2.plan_id = ip.id AND " . self::rowDueSql('is2') . " > 0.009) as next_due
                 FROM installment_plans ip
                 LEFT JOIN cases c ON ip.case_id = c.id
                 LEFT JOIN patient_folders pf ON c.folder_id = pf.id
@@ -801,6 +1057,56 @@ class Installment {
 
         $sql .= " ORDER BY ip.created_at DESC LIMIT {$limit} OFFSET {$offset}";
         return $this->db->fetchAll($sql, $params);
+    }
+
+    /**
+     * The rows of one tab of the installments page ('' = running plans, 'pending',
+     * 'overdue', 'this_week', 'upcoming'), narrowed by a name, phone, patient code
+     * or case number.
+     */
+    public function listFor(string $status, string $search = '', $doctorId = null): array {
+        switch ($status) {
+            case 'pending':   $rows = $this->getPendingPlans($doctorId); break;
+            case 'overdue':   $rows = $this->getOverdue($doctorId); break;
+            case 'this_week': $rows = $this->getUpcoming(7, $doctorId); break;
+            case 'upcoming':  $rows = $this->getUpcoming(30, $doctorId); break;
+            default:          $rows = $this->getActivePlans(1, 100000, $doctorId);
+        }
+        // Digits typed on a Kurdish keyboard find the same phone.
+        $needle = strtr(trim($search), ['٠'=>'0','١'=>'1','٢'=>'2','٣'=>'3','٤'=>'4','٥'=>'5','٦'=>'6','٧'=>'7','٨'=>'8','٩'=>'9']);
+        if ($needle === '') {
+            return $rows;
+        }
+        return array_values(array_filter($rows, function ($row) use ($needle) {
+            foreach (['patient_name', 'patient_phone', 'patient_code', 'case_number'] as $key) {
+                if (mb_stripos((string)($row[$key] ?? ''), $needle) !== false) {
+                    return true;
+                }
+            }
+            return false;
+        }));
+    }
+
+    /**
+     * Plans a doctor sent that the accountant has not approved yet, oldest first,
+     * each with the terms that agree with today's debt ('suggested', see
+     * suggestTerms()). Read-only.
+     */
+    public function getPendingPlans($doctorId = null): array {
+        $sql = "SELECT ip.*, c.case_number, p.id AS patient_id, p.full_name AS patient_name, p.phone AS patient_phone, p.patient_code,
+                       u.full_name AS doctor_name, pf.doctor_id
+                FROM installment_plans ip
+                JOIN cases c ON c.id = ip.case_id
+                JOIN patient_folders pf ON pf.id = c.folder_id
+                JOIN patients p ON p.id = pf.patient_id
+                LEFT JOIN users u ON u.id = pf.doctor_id
+                WHERE ip.status = 'pending'" . ($doctorId ? ' AND pf.doctor_id = ' . (int)$doctorId : '') . "
+                ORDER BY ip.created_at, ip.id";
+        $plans = $this->db->fetchAll($sql);
+        foreach ($plans as &$plan) {
+            $plan['suggested'] = $this->suggestTerms((int)$plan['id']);
+        }
+        return $plans;
     }
 
     /**
@@ -848,6 +1154,12 @@ class Installment {
             if ($amount <= 0) {
                 throw new Exception('بڕی پارە دەبێت گەورەتر بێت لە سفر');
             }
+            // More than the plan has left is not instalment money: it would become a
+            // balance nobody sees in the day's cash.
+            $left = $this->position($plan)['left'];
+            if ($amount > $left + 0.009) {
+                throw new Exception('لەم پلانەدا تەنها ' . number_format($left) . ' ماوە. ئەگەر نەخۆشەکە زیاتری دا، زیادەکە بە «ئامانەت» وەربگرە');
+            }
 
             // Record the money in the main payments table (auto-approved:
             // this direct path is used by admin/accountant collection only).
@@ -875,6 +1187,7 @@ class Installment {
             ], 'id = :id', ['id' => (int)$paymentId]);
             $installmentPaymentId = (int)$paymentId;
             $paymentId = (int)$payResult['payment_id'];
+            $this->syncPlan((int)$planId);
 
             $this->db->commit();
 
@@ -915,9 +1228,7 @@ class Installment {
             'received_by' => $userId,
             'notes' => $notes
         ]);
-        $this->updatePlanTotals($planId);
-        $this->updateScheduleStatuses($planId);
-        $this->checkPlanCompletionFlexible($planId);
+        $this->syncPlan((int)$planId);
         return $ipId;
     }
 
@@ -994,20 +1305,12 @@ class Installment {
             return null;
         }
 
-        // Get total payments from installment_payments table
-        $sql = "SELECT COALESCE(SUM(CASE WHEN ip.payment_id IS NULL OR p.status='approved' THEN ip.amount ELSE 0 END), 0) as total_paid
-                FROM installment_payments ip LEFT JOIN payments p ON p.id=ip.payment_id
-                WHERE ip.plan_id = :plan_id";
-        $result = $this->db->fetch($sql, ['plan_id' => $planId]);
-        $totalPaidFromPayments = floatval($result['total_paid']);
-
-        // Total includes down payment
-        $totalPaid = $plan['down_payment'] + $totalPaidFromPayments;
-        $remainingBalance = max(0, $plan['total_amount'] - $totalPaid);
-        $creditBalance = max(0, $totalPaid - $plan['total_amount']);
-
-        // Get schedule with dynamic status
-        $schedule = $this->getScheduleWithDynamicStatus($planId, $totalPaidFromPayments);
+        $pos = $this->position($plan);
+        $totalPaidFromPayments = $pos['money'];
+        $totalPaid = $plan['down_payment'] + $totalPaidFromPayments; // includes the down payment
+        $remainingBalance = $pos['left'];
+        $creditBalance = $pos['credit'];
+        $schedule = $this->layout($plan, $pos);
 
         // Calculate overdue amount
         $overdueAmount = 0;
@@ -1026,163 +1329,39 @@ class Installment {
             'total_paid_installments' => $totalPaidFromPayments,
             'remaining_balance' => $remainingBalance,
             'credit_balance' => $creditBalance,
+            // Agreed once, but nobody has to pay it any more: a discount or a lower price.
+            'waived_amount' => $pos['waived'],
             'overdue_amount' => $overdueAmount,
             'schedule' => $schedule,
             'is_completed' => $remainingBalance <= 0,
-            'progress_percent' => $plan['total_amount'] > 0 ? min(100, round(($totalPaid / $plan['total_amount']) * 100, 1)) : 0
+            'progress_percent' => $plan['total_amount'] > 0 ? max(0, min(100, round((1 - $remainingBalance / $plan['total_amount']) * 100, 1))) : 0
         ];
     }
 
     /**
      * Get schedule with dynamically calculated status
-     * Payments are allocated to earliest due dates first
+     * Payments are allocated to earliest due dates first (see layout())
      */
-    public function getScheduleWithDynamicStatus($planId, $totalPaidFromPayments = null) {
-        if ($totalPaidFromPayments === null) {
-            $sql = "SELECT COALESCE(SUM(CASE WHEN ip.payment_id IS NULL OR p.status='approved' THEN ip.amount ELSE 0 END), 0) as total
-                    FROM installment_payments ip LEFT JOIN payments p ON p.id=ip.payment_id
-                    WHERE ip.plan_id = :plan_id";
-            $result = $this->db->fetch($sql, ['plan_id' => $planId]);
-            $totalPaidFromPayments = floatval($result['total']);
-        }
-
-        $sql = "SELECT * FROM installment_schedule WHERE plan_id = :plan_id ORDER BY due_date ASC, installment_number ASC";
-        $schedule = $this->db->fetchAll($sql, ['plan_id' => $planId]);
-
-        $remainingPayment = $totalPaidFromPayments;
-        $today = date('Y-m-d');
-        $result = [];
-
-        foreach ($schedule as $sch) {
-            $amount = floatval($sch['amount']);
-
-            // Calculate how much of this installment is covered
-            $coveredAmount = min($remainingPayment, $amount);
-            $dynamicRemaining = $amount - $coveredAmount;
-
-            // Determine dynamic status
-            if ($coveredAmount >= $amount) {
-                $dynamicStatus = 'paid';
-            } elseif ($coveredAmount > 0) {
-                $dynamicStatus = 'partial';
-            } elseif ($sch['due_date'] < $today) {
-                $dynamicStatus = 'overdue';
-            } else {
-                $dynamicStatus = 'pending';
-            }
-
-            $sch['dynamic_paid'] = $coveredAmount;
-            $sch['dynamic_remaining'] = $dynamicRemaining;
-            $sch['dynamic_status'] = $dynamicStatus;
-            $sch['is_overdue'] = $sch['due_date'] < $today && $dynamicStatus !== 'paid';
-
-            $result[] = $sch;
-
-            $remainingPayment -= $coveredAmount;
-        }
-
-        return $result;
-    }
-
-    /**
-     * Update plan totals (cached values)
-     */
-    private function updatePlanTotals($planId) {
-        $sql = "SELECT COALESCE(SUM(CASE WHEN ip.payment_id IS NULL OR p.status='approved' THEN ip.amount ELSE 0 END), 0) as total
-                FROM installment_payments ip LEFT JOIN payments p ON p.id=ip.payment_id
-                WHERE ip.plan_id = :plan_id";
-        $result = $this->db->fetch($sql, ['plan_id' => $planId]);
-        $totalPaid = floatval($result['total']);
-
+    public function getScheduleWithDynamicStatus($planId) {
         $plan = $this->getPlanById($planId);
-        $totalWithDownPayment = $plan['down_payment'] + $totalPaid;
-        $creditBalance = max(0, $totalWithDownPayment - $plan['total_amount']);
-
-        $this->db->update('installment_plans', [
-            'total_paid' => $totalPaid,
-            'credit_balance' => $creditBalance
-        ], 'id = :id', ['id' => $planId]);
-    }
-
-    /**
-     * Update schedule statuses based on total payments
-     * This updates the legacy paid_amount field for backward compatibility
-     */
-    private function updateScheduleStatuses($planId) {
-        $sql = "SELECT COALESCE(SUM(CASE WHEN ip.payment_id IS NULL OR p.status='approved' THEN ip.amount ELSE 0 END), 0) as total
-                FROM installment_payments ip LEFT JOIN payments p ON p.id=ip.payment_id
-                WHERE ip.plan_id = :plan_id";
-        $result = $this->db->fetch($sql, ['plan_id' => $planId]);
-        $remainingPayment = floatval($result['total']);
-
-        $sql = "SELECT * FROM installment_schedule WHERE plan_id = :plan_id ORDER BY due_date ASC, installment_number ASC";
-        $schedule = $this->db->fetchAll($sql, ['plan_id' => $planId]);
-
-        $today = date('Y-m-d');
-
-        foreach ($schedule as $sch) {
-            $amount = floatval($sch['amount']);
-            $coveredAmount = min($remainingPayment, $amount);
-
-            // Determine status
-            if ($coveredAmount >= $amount) {
-                $status = 'paid';
-            } elseif ($coveredAmount > 0) {
-                $status = 'partial';
-            } elseif ($sch['due_date'] < $today) {
-                $status = 'overdue';
-            } else {
-                $status = 'pending';
-            }
-
-            // Update schedule row
-            $this->db->update('installment_schedule', [
-                'paid_amount' => $coveredAmount,
-                'status' => $status,
-                'paid_date' => $status === 'paid' ? date('Y-m-d') : $sch['paid_date']
-            ], 'id = :id', ['id' => $sch['id']]);
-
-            $remainingPayment -= $coveredAmount;
-        }
-    }
-
-    /**
-     * Check if plan is completed (flexible version)
-     */
-    private function checkPlanCompletionFlexible($planId) {
-        $summary = $this->getPlanSummary($planId);
-        if ($summary && $summary['remaining_balance'] <= 0) {
-            $this->db->update('installment_plans', ['status' => 'completed'], 'id = :id', ['id' => $planId]);
-        }
+        return $plan ? $this->layout($plan, $this->position($plan)) : [];
     }
 
     /**
      * Rebuild a plan's cached totals and schedule statuses after money on it
      * moved from OUTSIDE this class — a canonical receipt reversed elsewhere
      * (classes/ApprovalReversal.php), or a schedule entry removed.
-     *
-     * Public so those paths do not have to duplicate the formulas: every
-     * figure here is derived from installment_payments joined to the receipt
-     * that backs it, so a refunded receipt simply stops counting.
      */
     public function recomputePlan($planId) {
-        $planId = (int)$planId;
-        $plan = $this->getPlanById($planId);
-        if (!$plan) {
+        $plan = $this->getPlanById((int)$planId);
+        if ($plan && !in_array($plan['status'], ['active', 'completed'], true)) {
+            // Not running any more: only money that really went through it counts.
+            $pos = $this->position($plan);
+            $this->db->update('installment_plans', ['total_paid' => $pos['money'], 'credit_balance' => $pos['credit']],
+                'id = :id', ['id' => (int)$planId]);
             return;
         }
-        $this->updatePlanTotals($planId);
-        $this->updateScheduleStatuses($planId);
-
-        if ($plan['status'] === 'completed') {
-            // Coverage receded — a finished plan is owed money again.
-            $summary = $this->getPlanSummary($planId);
-            if ($summary && $summary['remaining_balance'] > 0.009) {
-                $this->db->update('installment_plans', ['status' => 'active'], 'id = :id', ['id' => $planId]);
-            }
-        } elseif ($plan['status'] === 'active') {
-            $this->checkPlanCompletionFlexible($planId);
-        }
+        $this->syncPlan((int)$planId);
     }
 
     /**
@@ -1206,31 +1385,20 @@ class Installment {
             // canonical receipt; its allocations remain as immutable history
             // and stop counting because the receipt becomes refunded.
             if (empty($payment['payment_id'])) {
-                throw new Exception('This is a legacy installment entry without a canonical receipt and cannot be deleted.');
+                throw new Exception('ئەم پارەدانە تۆماری کۆنە و قەبزی نییە، بۆیە ناسڕدرێتەوە');
             }
             require_once __DIR__ . '/Payment.php';
             $reversal = (new Payment())->refund(
                 (int)$payment['payment_id'],
-                'Installment payment reversed',
+                'هەڵوەشاندنەوەی پارەدانی قیست',
                 (int)$userId
             );
             if (empty($reversal['success'])) {
-                throw new Exception($reversal['message'] ?? 'Payment reversal failed.');
+                throw new Exception($reversal['message'] ?? 'هەڵوەشاندنەوەی پارەدان سەرنەکەوت');
             }
 
-            // Recalculate totals
-            $this->updatePlanTotals($planId);
-            $this->updateScheduleStatuses($planId);
-
-            // Check completion status
-            $plan = $this->getPlanById($planId);
-            if ($plan['status'] === 'completed') {
-                // Reopen if no longer fully paid
-                $summary = $this->getPlanSummary($planId);
-                if ($summary['remaining_balance'] > 0) {
-                    $this->db->update('installment_plans', ['status' => 'active'], 'id = :id', ['id' => $planId]);
-                }
-            }
+            // Payment::refund() already lined the plan up (a finished one is open again).
+            $this->syncPlan((int)$planId);
 
             $this->db->commit();
             return ['success' => true, 'message' => 'پارەدان سڕایەوە'];
@@ -1258,7 +1426,7 @@ class Installment {
             }
 
             // Recalculate statuses with new dates
-            $this->updateScheduleStatuses($planId);
+            $this->syncPlan((int)$planId);
 
             $this->db->commit();
             return ['success' => true, 'message' => 'بەروارەکان نوێکرایەوە'];
@@ -1321,13 +1489,17 @@ class Installment {
                     ['plan_id' => $planId]
                 );
 
-                $newDueDate = new DateTime($lastSchedule['due_date']);
-                $newDueDate->modify('+1 month');
+                // Keep the plan's own day of the month (31 → 28 → 31), unless it was moved by hand.
+                $start = $this->getPlanById($planId)['start_date'];
+                $lastNo = (int)$lastSchedule['installment_number'];
+                $newDueDate = self::monthsLater($start, $lastNo) === $lastSchedule['due_date']
+                    ? self::monthsLater($start, $lastNo + 1)
+                    : self::monthsLater($lastSchedule['due_date'], 1);
 
                 $this->db->insert('installment_schedule', [
                     'plan_id' => $planId,
                     'installment_number' => $lastSchedule['installment_number'] + 1,
-                    'due_date' => $newDueDate->format('Y-m-d'),
+                    'due_date' => $newDueDate,
                     'amount' => $currentRemaining,
                     'status' => 'pending'
                 ]);
@@ -1345,7 +1517,7 @@ class Installment {
                 ], 'id = :id', ['id' => $next['id']]);
             }
 
-            // Set current month's amount to what was paid (dynamic_paid)
+            // Set current month's amount to what was covered (paid, or waived)
             $dynamicPaid = $current['amount'] - $currentRemaining;
             $this->db->update('installment_schedule', [
                 'amount' => $dynamicPaid,
@@ -1354,7 +1526,7 @@ class Installment {
             ], 'id = :id', ['id' => $scheduleId]);
 
             // Recalculate statuses
-            $this->updateScheduleStatuses($planId);
+            $this->syncPlan((int)$planId);
 
             $this->db->commit();
 
@@ -1371,40 +1543,30 @@ class Installment {
     }
 
     /**
-     * Get installment statistics
+     * Get installment statistics, of what is really left on the running plans.
+     * A pending proposal contributes nothing until it is activated.
+     * @param int|null $doctorId Only this doctor's patients (null = everybody)
      */
-    public function getStatistics() {
-        $stats = [];
-
-        // Total active plans — Step 3: status='active'-only, so a pending
-        // proposal contributes nothing to total_remaining until activated.
-        $sql = "SELECT COUNT(*) as count, SUM(remaining_amount) as total_remaining
-                FROM installment_plans WHERE status = 'active'";
-        $result = $this->db->fetch($sql);
-        $stats['active_plans'] = $result['count'];
-        $stats['total_remaining'] = $result['total_remaining'] ?? 0;
-
-        // Overdue amount
-        $sql = "SELECT SUM(is2.amount - is2.paid_amount) as overdue
-                FROM installment_schedule is2
-                INNER JOIN installment_plans ip ON is2.plan_id = ip.id
-                WHERE is2.status IN ('pending', 'partial', 'overdue')
-                AND is2.due_date < CURDATE() AND ip.status = 'active'";
-        $result = $this->db->fetch($sql);
-        $stats['overdue_amount'] = $result['overdue'] ?? 0;
-
-        // Due this month
-        $sql = "SELECT SUM(is2.amount - is2.paid_amount) as due_amount
-                FROM installment_schedule is2
-                INNER JOIN installment_plans ip ON is2.plan_id = ip.id
-                WHERE is2.status IN ('pending', 'partial')
-                AND MONTH(is2.due_date) = MONTH(CURDATE())
-                AND YEAR(is2.due_date) = YEAR(CURDATE())
-                AND ip.status = 'active'";
-        $result = $this->db->fetch($sql);
-        $stats['due_this_month'] = $result['due_amount'] ?? 0;
-
-        return $stats;
+    public function getStatistics($doctorId = null) {
+        $due = self::rowDueSql('is2');
+        $doctor = $doctorId ? ' AND pf.doctor_id = ' . (int)$doctorId : '';
+        $row = $this->db->fetch(
+            "SELECT COUNT(DISTINCT ip.id) AS plans, COALESCE(SUM({$due}), 0) AS total_remaining,
+                    COALESCE(SUM(CASE WHEN is2.due_date < CURDATE() THEN {$due} ELSE 0 END), 0) AS overdue,
+                    COALESCE(SUM(CASE WHEN is2.due_date BETWEEN DATE_FORMAT(CURDATE(), '%Y-%m-01') AND LAST_DAY(CURDATE())
+                                      THEN {$due} ELSE 0 END), 0) AS due_this_month
+             FROM installment_plans ip
+             JOIN cases c ON c.id = ip.case_id
+             JOIN patient_folders pf ON pf.id = c.folder_id
+             LEFT JOIN installment_schedule is2 ON is2.plan_id = ip.id
+             WHERE ip.status = 'active'{$doctor}"
+        );
+        return [
+            'active_plans' => (int)$row['plans'],
+            'total_remaining' => (float)$row['total_remaining'],
+            'overdue_amount' => (float)$row['overdue'],
+            'due_this_month' => (float)$row['due_this_month'],
+        ];
     }
 
     // autoAllocatePayment removed 2026-08-26: dead code (no callers).

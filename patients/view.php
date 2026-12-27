@@ -174,10 +174,12 @@ foreach ($treatmentPlans as $tp) {
 // The chart, the jobs, the transfer and the catalogue picker all live on the
 // plan's own page (treatment-plans/view.php); this tab only lists and creates.
 
-// Combined totals: folder debt + X-ray debt (only for own data)
+// The debt is PatientDebt's (a doctor's own work only), with what it is made of.
+$patientDebt = PatientDebt::of((int)$patientId, $auth->isRestrictedDoctor() ? (int)$doctorId : null);
+$patientDebtParts = PatientDebt::partsText($patientDebt);
 $statistics['xray_debt'] = $xrayDebt;
 $statistics['xray_paid'] = $xrayPaid;
-$statistics['total_debt'] = ($statistics['total_debt'] ?? 0) + $xrayDebt;
+$statistics['total_debt'] = $patientDebt['total'];
 $statistics['total_paid'] = ($statistics['total_paid'] ?? 0) + $xrayPaid;
 // Money given back under a پسوولەی گەڕاندنەوە is not paid any more.
 $statistics['refunded'] = IncomeColumn::refundedToPatient(Database::getInstance(), (int)$patientId, $auth->isRestrictedDoctor() ? (int)$doctorId : null);
@@ -2143,17 +2145,15 @@ require_once __DIR__ . '/../includes/case-button.php';
                     <?php if ($statistics['refunded'] > 0.009): ?><div class="stat-label-modern">گەڕێنراوەتەوە <?= number_format($statistics['refunded']) ?></div><?php endif; ?>
                     <div class="stat-label-modern">پارەی دراو</div>
                 </div>
-                <div class="stat-card-modern stat-debt" <?php if ($xrayDebt > 0): ?>title="دۆسیەکان: <?= number_format($statistics['total_debt'] - $xrayDebt) ?> | ئێکسڕەی: <?= number_format($xrayDebt) ?>"<?php endif; ?>>
+                <div class="stat-card-modern stat-debt"<?= $patientDebtParts !== '' ? ' title="' . $patientDebtParts . '"' : '' ?>>
                     <div class="stat-icon-modern">
                         <i class="fas fa-hand-holding-usd"></i>
                     </div>
                     <div class="stat-value-modern"><?= number_format($statistics['total_debt']) ?></div>
                     <div class="stat-label-modern">
                         قەرزی گشتی
-                        <?php if ($xrayDebt > 0): ?>
-                        <small style="display: block; font-size: 10px; opacity: 0.8; margin-top: 2px;">
-                            (دۆسیە: <?= number_format($statistics['total_debt'] - $xrayDebt) ?> + ئێکسڕەی: <?= number_format($xrayDebt) ?>)
-                        </small>
+                        <?php if ($patientDebtParts !== ''): ?>
+                        <small style="display: block; font-size: 10px; opacity: 0.8; margin-top: 2px;">(<?= $patientDebtParts ?>)</small>
                         <?php endif; ?>
                     </div>
                 </div>

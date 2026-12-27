@@ -170,18 +170,10 @@ try {
         $result = $db->fetch("SELECT COUNT(*) as count FROM patients WHERE id IN ($ids) AND YEAR(created_at) = YEAR(CURDATE()) AND MONTH(created_at) = MONTH(CURDATE())");
         $statistics['newThisMonth'] = $result['count'];
 
-        // Patients with debt (folder debt OR X-ray debt)
-        $result = $db->fetch("SELECT COUNT(DISTINCT patient_id) as count FROM (
-            SELECT pf.patient_id FROM patient_folders pf WHERE pf.patient_id IN ($ids)$doctorScope AND (pf.total_amount - pf.paid_amount - pf.discount_amount) > 0
-            UNION
-            SELECT xr.patient_id FROM xray_requests xr WHERE xr.patient_id IN ($ids) AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")
-        ) as debt_patients");
-        $statistics['patientsWithDebt'] = $result['count'];
-
-        // Total debt amount (folder debt + X-ray debt)
-        $folderDebtResult = $db->fetch("SELECT COALESCE(SUM(pf.total_amount - pf.paid_amount - pf.discount_amount), 0) as total FROM patient_folders pf WHERE pf.patient_id IN ($ids)$doctorScope AND (pf.total_amount - pf.paid_amount - pf.discount_amount) > 0");
-        $xrayDebtResult = $db->fetch("SELECT COALESCE(SUM(xr.final_amount), 0) as total FROM xray_requests xr WHERE xr.patient_id IN ($ids) AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")");
-        $statistics['totalDebt'] = ($folderDebtResult['total'] ?? 0) + ($xrayDebtResult['total'] ?? 0);
+        // Patients with debt, and how much — the same number the rows show
+        $debtTotals = PatientDebt::totals($profileDoctorId > 0 ? (int)$profileDoctorId : null, $patientIds);
+        $statistics['patientsWithDebt'] = $debtTotals['patients'];
+        $statistics['totalDebt'] = $debtTotals['total'];
     }
 
     // Generate HTML for the patients table

@@ -623,6 +623,10 @@ class CaseManager {
 
         // Update folder totals
         $this->folder->updateTotals($case['folder_id']);
+
+        // The case's instalments follow what is left to pay (Installment::syncPlan).
+        require_once __DIR__ . '/Installment.php';
+        (new Installment())->syncCase((int)$caseId);
     }
 
     /**

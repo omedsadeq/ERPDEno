@@ -6,7 +6,7 @@
 require_once __DIR__ . '/config/config.php';
 require_once __DIR__ . '/classes/Database.php';
 require_once __DIR__ . '/classes/Auth.php';
-require_once __DIR__ . '/classes/XrayManager.php';
+require_once __DIR__ . '/classes/PatientDebt.php';
 require_once __DIR__ . '/services/InvoicePdfService.php';
 
 $db   = Database::getInstance();
@@ -78,12 +78,10 @@ $sql = "SELECT a.id, a.appointment_date, a.appointment_time, a.duration, a.type,
                p.id AS patient_id, p.full_name AS patient_name, p.phone AS patient_phone,
                u.full_name AS doctor_name,
                wt.work_name,
-               (
-                   COALESCE((SELECT SUM(pf.total_amount - pf.paid_amount - pf.discount_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0)
-                 + COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status='completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-               ) AS total_debt
+               COALESCE(pd.total_debt, 0) AS total_debt
         FROM appointments a
         LEFT JOIN patients   p  ON a.patient_id   = p.id
+        LEFT JOIN " . PatientDebt::tableSql() . " pd ON pd.patient_id = p.id
         LEFT JOIN users      u  ON a.doctor_id    = u.id
         LEFT JOIN work_types wt ON a.work_type_id = wt.id
         WHERE {$where}

@@ -145,14 +145,7 @@ if (!$search) {
         $activeFoldersCount = $patientManager->countActiveFolders();
         $closedFoldersCount = $patientManager->countClosedFolders();
         $patientsWithDebt = $patientManager->countPatientsWithDebt();
-        $folderDebtAmount = $patientManager->getTotalDebtAmount();
-
-        // Add X-ray debt to total
-        $db = Database::getInstance();
-        $xrayDebtSql = "SELECT COALESCE(SUM(final_amount), 0) as total FROM xray_requests WHERE status = 'completed' AND payment_status IN (" . XrayManager::debtStatusSqlList() . ")";
-        $xrayDebtResult = $db->fetch($xrayDebtSql);
-        $xrayDebt = $xrayDebtResult['total'] ?? 0;
-        $totalDebtAmount = $folderDebtAmount + $xrayDebt;
+        $totalDebtAmount = $patientManager->getTotalDebtAmount();
 
         $patientsWithAlerts = $patientManager->countPatientsWithMedicalAlerts();
         $newPatientsThisMonth = $patientManager->countNewPatientsThisMonth();

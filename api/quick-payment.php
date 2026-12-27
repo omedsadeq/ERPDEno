@@ -9,13 +9,14 @@ require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/Payment.php';
 require_once __DIR__ . '/../classes/Patient.php';
+require_once __DIR__ . '/../classes/DebtPayment.php';
 
 header('Content-Type: application/json');
 
 $auth = new Auth();
 if (!$auth->isLoggedIn()) {
     http_response_code(401);
-    echo json_encode(['success' => false, 'message' => 'Unauthorized']);
+    echo json_encode(['success' => false, 'message' => 'تکایە دووبارە بچۆ ژوورەوە']);
     exit;
 }
 
@@ -29,13 +30,13 @@ if (!$auth->isAdmin() && !$auth->isAccountant() && !$auth->isReceptionist()) {
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
-    echo json_encode(['success' => false, 'message' => 'Method not allowed']);
+    echo json_encode(['success' => false, 'message' => 'تەنها POST قبووڵە']);
     exit;
 }
 Csrf::require();
 
 $db = Database::getInstance();
-$payment = new Payment();
+$debtPayment = new DebtPayment();
 $patientManager = new Patient();
 $currentUser = $auth->getCurrentUser();
 
@@ -48,79 +49,43 @@ try {
 
     // Validate
     if (!$patientId || $amount <= 0) {
-        throw new Exception('Invalid input data');
+        throw new Exception('تکایە نەخۆش و بڕی پارە بە دروستی داخل بکە');
     }
 
     // Get patient info
     $patient = $patientManager->getById($patientId);
     if (!$patient) {
-        throw new Exception('Patient not found');
+        throw new Exception('نەخۆش نەدۆزرایەوە');
     }
 
-    // Get ALL of the patient's open cases with debt, oldest first — the payment
-    // is allocated across them so one case is never driven past its balance
-    $sql = "SELECT c.id, c.case_number, c.total_amount, c.paid_amount, c.discount_amount,
-            (c.total_amount - c.paid_amount - c.discount_amount) as remaining
-            FROM cases c
-            INNER JOIN patient_folders pf ON c.folder_id = pf.id
-            WHERE pf.patient_id = :patient_id
-            AND (c.total_amount - c.paid_amount - c.discount_amount) > 0
-            AND c.status != 'closed'
-            ORDER BY c.created_at ASC";
-
-    $cases = $db->fetchAll($sql, ['patient_id' => $patientId]);
-
-    if (empty($cases)) {
-        throw new Exception('No active case with debt found for this patient');
+    // The same rule and the same writer as the pay window (api/debt_payment.php).
+    $payable = $debtPayment->payableTotal((int)$patientId);
+    if ($amount > $payable + 0.009) {
+        throw new Exception($payable > 0.009
+            ? 'بڕی پارە لە قەرزی نەخۆش زیاترە. لێرە تەنها تا ' . number_format($payable) . ' وەردەگیرێت'
+            : 'ئەم نەخۆشە هیچ قەرزێکی نییە کە لێرە وەربگیرێت');
     }
-
-    $totalRemaining = 0;
-    foreach ($cases as $c) { $totalRemaining += (float)$c['remaining']; }
-    if ($amount > $totalRemaining) {
-        throw new Exception('بڕی پارە لە کۆی قەرزی نەخۆش زیاترە (' . number_format($totalRemaining) . ')');
+    $result = $debtPayment->distributePayment(
+        (int)$patientId, $amount, $paymentMethod, $currentUser['id'],
+        $notes ?: 'پارەدانی خێرا لە بەشی قەرزەکانەوە'
+    );
+    if (empty($result['success'])) {
+        throw new Exception($result['message'] ?? 'پارەکە تۆمار نەکرا');
     }
+    $paymentIds = array_values(array_filter(array_column($result['allocations'], 'payment_id')));
+    $first = $paymentIds ? $db->fetch('SELECT payment_number, case_id FROM payments WHERE id = ?', [$paymentIds[0]]) : null;
 
-    // Allocate oldest-first; each directPayment is atomic on its own (it manages
-    // its own transaction internally — do NOT wrap it in another one)
-    $amountLeft   = $amount;
-    $firstResult  = null;
-    $firstCase    = null;
-    $paymentIds   = [];
-    foreach ($cases as $c) {
-        if ($amountLeft <= 0) { break; }
-        $chunk = min($amountLeft, (float)$c['remaining']);
-        $result = $payment->directPayment([
-            'case_id' => $c['id'],
-            'payment_type' => 'cash',
-            'amount' => $chunk,
-            'payment_method' => $paymentMethod,
-            'notes' => $notes ?: 'پارەدانی خێرا لە بەشی قەرزەکانەوە'
-        ], $currentUser['id']);
-
-        if (!$result['success']) {
-            if ($firstResult === null) {
-                throw new Exception($result['message']);
-            }
-            break; // keep what was already collected; report the collected amount
-        }
-        if ($firstResult === null) { $firstResult = $result; $firstCase = $c; }
-        $paymentIds[] = $result['payment_id'];
-        $amountLeft -= $chunk;
-    }
-
-    // Return success with payment details
     echo json_encode([
         'success' => true,
-        'message' => 'Payment received successfully',
-        'payment_id' => $firstResult['payment_id'],
+        'message' => $result['message'],
+        'payment_id' => $paymentIds[0] ?? null,
         'payment_ids' => $paymentIds,
-        'payment_number' => $firstResult['payment_number'],
-        'case_number' => $firstCase['case_number'],
+        'payment_number' => $first['payment_number'] ?? null,
         'patient_name' => $patient['full_name'],
-        'amount' => $amount - $amountLeft,
-        // cases/receipt.php is the receipt endpoint that actually exists
-        'receipt_url' => APP_URL . '/cases/receipt.php?id=' . $firstCase['id']
-    ]);
+        'amount' => $result['total_paid'],
+        'allocations' => $result['allocations'],
+        'receipt_url' => $paymentIds ? APP_URL . '/cases/voucher.php?payment=' . $paymentIds[0] : null
+    ], JSON_UNESCAPED_UNICODE);
 
 } catch (Exception $e) {
     if ($db->inTransaction()) {

@@ -42,6 +42,7 @@ if (!$isAdmin && $folder['doctor_id'] != $currentUser['id']) {
 
 // Get cases for this folder
 $cases = $caseManager->getByFolder($folderId);
+$caseMoney = PatientDebt::byCase(array_column($cases, 'id'));
 $patient = $patientManager->getById($folder['patient_id']);
 
 $pageTitle = $folder['folder_name'];
@@ -811,7 +812,7 @@ strong {
                     </thead>
                     <tbody>
                         <?php foreach ($cases as $case): ?>
-                        <?php $remaining = $case['total_amount'] - $case['paid_amount'] - $case['discount_amount']; ?>
+                        <?php $remaining = $caseMoney[(int)$case['id']]['balance']; ?>
                         <tr>
                             <td>
                                 <a href="<?= APP_URL ?>/cases/view.php?id=<?= $case['id'] ?>">
@@ -860,6 +861,12 @@ strong {
                 <h4 class="panel-title"><i class="fas fa-calculator"></i> پوختە</h4>
             </div>
             <div class="panel-body">
+                <?php
+                // The receipts' own discounts, and the work no approved receipt covers yet
+                // (that is not a debt), so the lines add up: گشتی − داشکاندن − دراو − پەسەندنەکراو = ماوە.
+                $folderDiscount = max((float)$folder['discount_amount'], array_sum(array_column($caseMoney, 'discount')));
+                $folderWaiting = max(0, (float)$folder['total_amount'] - $folderDiscount - (float)$folder['paid_amount'] - array_sum(array_column($caseMoney, 'balance')));
+                ?>
                 <table class="summary-table">
                     <tr>
                         <td>کۆی گشتی</td>
@@ -867,15 +874,21 @@ strong {
                     </tr>
                     <tr>
                         <td>داشکاندن</td>
-                        <td style="color: #ff9800;"><?= number_format($folder['discount_amount']) ?></td>
+                        <td style="color: #ff9800;"><?= number_format($folderDiscount) ?></td>
                     </tr>
+                    <?php if ($folderWaiting > 0.009): ?>
+                    <tr>
+                        <td title="ئیشێک کە وەسڵەکەی هێشتا پەسەند نەکراوە — تا پەسەند نەکرێت نابێتە قەرز">هێشتا پەسەند نەکراوە</td>
+                        <td style="color: #607d8b;"><?= number_format($folderWaiting) ?></td>
+                    </tr>
+                    <?php endif; ?>
                     <tr>
                         <td>پارەی دراو</td>
                         <td style="color: #4caf50;"><?= number_format($folder['paid_amount']) ?></td>
                     </tr>
                     <tr class="summary-total">
-                        <?php $remaining = $folder['total_amount'] - $folder['paid_amount'] - $folder['discount_amount']; ?>
-                        <td>ماوە</td>
+                        <?php $remaining = array_sum(array_column($caseMoney, 'balance')); ?>
+                        <td>ماوە (قەرز)</td>
                         <td style="color: <?= $remaining > 0 ? '#f44336' : '#4caf50' ?>;">
                             <?= number_format($remaining) ?>
                         </td>

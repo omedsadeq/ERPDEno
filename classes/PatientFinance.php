@@ -7,11 +7,10 @@
  * patient's scoped case ids, loops/merges their outputs, and sums totals.
  *
  * v_patient_financial_summary (Task 2) provides the same case_balance figure
- * as a plain SQL view for list pages. summary()'s case_balance is guaranteed
- * to agree with it because both sum the identical per-case formula — this
- * class loops AccountingLedger::getSummary($caseId)['balance'], the view sums
- * v_case_financial_summary.balance, and both of those in turn are
- * max(0, approved - paid) computed per case from case_invoices/payment_allocations.
+ * as a plain SQL view for list pages, and PatientDebt (the one source of a
+ * debt) reads the same v_case_financial_summary.balance, so summary() agrees
+ * with every list. AccountingLedger::getSummary()['balance'] is the identical
+ * formula — max(0, approved - paid) per case.
  * (See tests/cases/PatientFinanceTest.php's view-vs-service assertion.)
  */
 require_once __DIR__ . '/../config/config.php';
@@ -20,6 +19,7 @@ require_once __DIR__ . '/AccountingLedger.php';
 require_once __DIR__ . '/Installment.php';
 require_once __DIR__ . '/XrayManager.php';
 require_once __DIR__ . '/DebtPayment.php';
+require_once __DIR__ . '/PatientDebt.php';
 
 class PatientFinance
 {
@@ -44,9 +44,10 @@ class PatientFinance
 
     /**
      * @return array ['total_invoiced','total_discount','approved','paid',
-     *   'pending_requests','case_balance','xray_outstanding','credit',
+     *   'pending_requests','case_balance','xray_outstanding','opening','credit',
      *   'installment_remaining','net_debt'] — all floats.
-     *   net_debt = max(0, case_balance + xray_outstanding - credit).
+     *   The debt parts and net_debt are PatientDebt::of() — the one source every
+     *   page reads: net_debt = max(0, case + xray + opening - credit).
      */
     public function summary(int $patientId, ?int $doctorUserId = null): array
     {
@@ -56,28 +57,20 @@ class PatientFinance
         $totalDiscount = 0.0;
         $approved = 0.0;
         $paid = 0.0;
-        $caseBalance = 0.0;
         foreach ($caseIds as $caseId) {
             $caseSummary = $this->ledger->getSummary($caseId);
             $totalInvoiced += (float)$caseSummary['total_invoiced'];
             $totalDiscount += (float)$caseSummary['total_discount'];
             $approved += (float)$caseSummary['approved'];
             $paid += (float)$caseSummary['paid'];
-            $caseBalance += (float)$caseSummary['balance'];
         }
 
         $pendingRequests = $this->pendingRequestsTotal($caseIds);
         $installmentRemaining = $this->installmentRemainingTotal($caseIds);
 
-        $xrayOutstanding = $doctorUserId !== null
-            ? $this->xrayManager->getPatientXrayDebtForDoctor($patientId, $doctorUserId)
-            : $this->xrayManager->getPatientXrayDebt($patientId);
-
-        // Credit is a patient-level resource (overpayment refunds), not owned
-        // by any one doctor's folders — it is not part of the "folders/cases/
-        // x-rays" doctor-scoped set, so it is read the same way regardless of
-        // $doctorUserId.
-        $credit = (float)$this->debtPayment->getPatientCredit($patientId);
+        // Credit and the opening balance are the patient's own, not one doctor's:
+        // they count the same whatever $doctorUserId is.
+        $debt = PatientDebt::of($patientId, $doctorUserId);
 
         return [
             'total_invoiced'        => $totalInvoiced,
@@ -85,11 +78,12 @@ class PatientFinance
             'approved'              => $approved,
             'paid'                  => $paid,
             'pending_requests'      => $pendingRequests,
-            'case_balance'          => $caseBalance,
-            'xray_outstanding'      => (float)$xrayOutstanding,
-            'credit'                => $credit,
+            'case_balance'          => $debt['case'],
+            'xray_outstanding'      => $debt['xray'],
+            'opening'               => $debt['opening'],
+            'credit'                => $debt['credit'],
             'installment_remaining' => $installmentRemaining,
-            'net_debt'              => max(0.0, $caseBalance + (float)$xrayOutstanding - $credit),
+            'net_debt'              => $debt['total'],
         ];
     }
 

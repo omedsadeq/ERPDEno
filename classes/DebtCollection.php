@@ -7,6 +7,8 @@
 require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/Database.php';
 require_once __DIR__ . '/XrayManager.php';
+require_once __DIR__ . '/PatientDebt.php';
+require_once __DIR__ . '/Installment.php';
 
 class DebtCollection {
     private $db;
@@ -16,42 +18,19 @@ class DebtCollection {
     }
 
     /**
-     * Money-critical case debt for one patient, derived from the accounting
-     * ledger (v_case_financial_summary.balance = max(0, approved-paid) per
-     * case) rather than the legacy patient_folders/cases mirror columns
-     * (Task 15: legacy repoint). Self-contained correlated subquery — safe to
-     * interpolate more than once into the same outer query, each occurrence
-     * gets its own scope.
-     */
-    private function caseDebtSql($patientAlias = 'p') {
-        return "(SELECT COALESCE(SUM(vcs.balance), 0)
-                 FROM cases cd
-                 INNER JOIN patient_folders pfd ON cd.folder_id = pfd.id
-                 INNER JOIN v_case_financial_summary vcs ON vcs.case_id = cd.id
-                 WHERE pfd.patient_id = {$patientAlias}.id)";
-    }
-
-    /**
      * Get all patients with outstanding debt + their last call info
      *
      * $doctorId     whose patients the VIEWER may see (a restricted doctor: own only).
      * $debtDoctorId the page's «دکتۆر» filter: only patients who still owe for
      *               this doctor's work.
+     * $workFilter   'done': every work behind the debt has the ✓ of «ئیشی تەواوبوو»;
+     *               'open': some have none. Only chooses rows, never the figures.
      *
      * Each row also carries debtDetails() and its last payment (lastPayments()).
      */
-    public function getDebtors($search = '', $callFilter = '', $sortBy = 'total_debt', $sortDir = 'DESC', $debtTypeFilter = '', $installmentDueFilter = '', $installmentDate = '', $dueDateFrom = '', $dueDateTo = '', $doctorId = null, $debtDoctorId = 0) {
+    public function getDebtors($search = '', $callFilter = '', $sortBy = 'total_debt', $sortDir = 'DESC', $debtTypeFilter = '', $installmentDueFilter = '', $installmentDate = '', $dueDateFrom = '', $dueDateTo = '', $doctorId = null, $debtDoctorId = 0, $workFilter = '') {
         $params = [];
-
-        // Doctor scope: a doctor sees ONLY their own patients (a folder they own,
-        // or an X-ray debt they requested). Null = no scoping (admin/accountant).
-        $doctorScopeSql = '';
-        if ($doctorId !== null) {
-            $doctorScopeSql = " AND (EXISTS (SELECT 1 FROM patient_folders pf_doc WHERE pf_doc.patient_id = p.id AND pf_doc.doctor_id = :doc_scope)
-                                  OR EXISTS (SELECT 1 FROM xray_requests xr_doc WHERE xr_doc.patient_id = p.id AND xr_doc.requested_by = :doc_scope2 AND xr_doc.status = 'completed' AND xr_doc.payment_status IN (" . XrayManager::debtStatusSqlList() . ")))";
-            $params['doc_scope']  = (int)$doctorId;
-            $params['doc_scope2'] = (int)$doctorId;
-        }
+        $doctorId = $doctorId !== null ? (int)$doctorId : null;
 
         $allowedSorts = ['total_debt', 'patient_name', 'last_call_date', 'remaining_balance', 'next_installment_due_date', 'next_due_date', 'work_date'];
         $sortBy = in_array($sortBy, $allowedSorts) ? $sortBy : 'total_debt';
@@ -72,234 +51,117 @@ class DebtCollection {
             [$dueDateFrom, $dueDateTo] = [$dueDateTo, $dueDateFrom];
         }
 
-        // Task 15: repointed to the derived ledger view — a case's due-date/
-        // due-amount now hinges on v_case_financial_summary.balance rather
-        // than the legacy cases.total_amount/paid_amount/discount_amount mirror.
-        $normalDueDateSql = "(SELECT MIN(c_due.payment_due_date)
-                 FROM cases c_due
-                 INNER JOIN patient_folders pf_due ON c_due.folder_id = pf_due.id
-                 INNER JOIN v_case_financial_summary vcs_due ON vcs_due.case_id = c_due.id
-                 WHERE pf_due.patient_id = p.id
-                 AND c_due.payment_due_date IS NOT NULL
-                 AND vcs_due.balance > 0
-                 AND NOT EXISTS (
-                    SELECT 1 FROM installment_plans ip_due
-                    WHERE ip_due.case_id = c_due.id AND ip_due.status = 'active'
-                 ))";
-
-        $normalDueAmountSql = "(SELECT SUM(vcs_due_amt.balance)
-                 FROM cases c_due_amt
-                 INNER JOIN patient_folders pf_due_amt ON c_due_amt.folder_id = pf_due_amt.id
-                 INNER JOIN v_case_financial_summary vcs_due_amt ON vcs_due_amt.case_id = c_due_amt.id
-                 WHERE pf_due_amt.patient_id = p.id
-                 AND c_due_amt.payment_due_date IS NOT NULL
-                 AND vcs_due_amt.balance > 0
-                 AND NOT EXISTS (
-                    SELECT 1 FROM installment_plans ip_due_amt
-                    WHERE ip_due_amt.case_id = c_due_amt.id AND ip_due_amt.status = 'active'
-                 ))";
-
-        $nextInstallmentDueDateSql = "(SELECT isch.due_date FROM installment_schedule isch
-                 INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-                 INNER JOIN cases c2 ON ip2.case_id = c2.id
-                 INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-                 WHERE pf3.patient_id = p.id
-                 AND ip2.status = 'active'
-                 AND isch.status IN ('pending', 'partial', 'overdue')
-                 AND (isch.amount - isch.paid_amount) > 0
-                 ORDER BY isch.due_date ASC, isch.installment_number ASC
-                 LIMIT 1)";
-
+        // The debt and its parts are PatientDebt's, as on every other page: a caller
+        // never says a number the pay window does not agree with. A restricted
+        // doctor gets the debt on their own work only.
+        $scope = $doctorId !== null ? " AND pf.doctor_id = {$doctorId}" : '';
+        $due = Installment::rowDueSql('isch');
         $sql = "SELECT
                 p.id as patient_id,
                 p.patient_code,
                 p.full_name as patient_name,
                 p.phone,
                 p.phone2,
+                pd.case_debt, pd.xray_debt, pd.opening_debt, pd.credit_balance, pd.total_debt,
 
-                -- Folder debt
-                COALESCE((SELECT SUM(pf.total_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as folder_total,
-                COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as folder_paid,
-                COALESCE((SELECT SUM(pf.discount_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as folder_discount,
+                -- the part of the debt that is on a running installment plan, and the rest
+                LEAST(COALESCE(pl.plan_left, 0), pd.total_debt) as installment_debt,
+                GREATEST(pd.total_debt - COALESCE(pl.plan_left, 0), 0) as normal_debt,
+                COALESCE(pl.active_installments, 0) as active_installments,
+                pl.next_installment_number,
+                pl.next_installment_due_date,
+                pl.next_installment_amount,
+                COALESCE(pl.overdue_installments, 0) as overdue_installments,
+                COALESCE(pl.overdue_installment_amount, 0) as overdue_installment_amount,
+                COALESCE(pl.due_today_installments, 0) as due_today_installments,
+                COALESCE(pl.upcoming_installments, 0) as upcoming_installments,
 
-                -- X-ray debt
-                COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed'), 0) as xray_total,
-                COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status = 'paid'), 0) as xray_paid,
-
-                -- Combined totals
-                (COALESCE((SELECT SUM(pf.total_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) +
-                 COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed'), 0)) as total_amount,
-
-                (COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) +
-                 COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status = 'paid'), 0)) as total_paid,
-
-                -- Review fix (Finding 1): remaining x-ray debt (not the frozen
-                -- final_amount) — see XrayManager::remainingAmountSql() docblock.
-                -- Post-merge follow-up #1: total_debt now nets against
-                -- patient_credits.balance (pc, 1:1 LEFT JOIN below) exactly like
-                -- debts.php's post-Task-15 fix, so the call queue agrees with
-                -- debts.php/api/patient-debt.php/the statement page for the same
-                -- patient — a collector never quotes a number the payment API
-                -- won't confirm. GREATEST(0, ...) floors a fully-credit-covered
-                -- patient at 0, which HAVING total_debt > 0 below then drops
-                -- from the queue entirely.
-                GREATEST(0, " . $this->caseDebtSql() . " +
-                 COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-                 - COALESCE(pc.balance, 0)) as total_debt,
-
-                COALESCE(pc.balance, 0) as credit_balance,
-
-                -- Installment info
-                COALESCE((SELECT SUM(GREATEST(ip.total_amount - ip.down_payment - COALESCE((SELECT SUM(ipay.amount) FROM installment_payments ipay WHERE ipay.plan_id = ip.id), 0), 0))
-                 FROM installment_plans ip
-                 INNER JOIN cases c ON ip.case_id = c.id
-                 INNER JOIN patient_folders pf2 ON c.folder_id = pf2.id
-                 WHERE pf2.patient_id = p.id AND ip.status = 'active'), 0) as installment_debt,
-
-                -- normal_debt = netted total_debt (patient_credits already
-                -- applied) minus active installment debt, floored at 0 — same
-                -- derivation as before, now off the net figure so a
-                -- credit-covered patient never shows leftover normal debt.
-                GREATEST(
-                    (" . $this->caseDebtSql() . " +
-                     COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0))
-                    - COALESCE(pc.balance, 0)
-                    - COALESCE((SELECT SUM(GREATEST(ip.total_amount - ip.down_payment - COALESCE((SELECT SUM(ipay.amount) FROM installment_payments ipay WHERE ipay.plan_id = ip.id), 0), 0))
-                       FROM installment_plans ip
-                       INNER JOIN cases c ON ip.case_id = c.id
-                       INNER JOIN patient_folders pf2 ON c.folder_id = pf2.id
-                       WHERE pf2.patient_id = p.id AND ip.status = 'active'), 0),
-                    0
-                ) as normal_debt,
-
-                {$normalDueDateSql} as next_normal_due_date,
-                COALESCE({$normalDueAmountSql}, 0) as normal_due_amount,
-
-                (SELECT COUNT(*) FROM installment_plans ip
-                 INNER JOIN cases c ON ip.case_id = c.id
-                 INNER JOIN patient_folders pf2 ON c.folder_id = pf2.id
-                 WHERE pf2.patient_id = p.id AND ip.status = 'active') as active_installments,
-
-                (SELECT isch.installment_number FROM installment_schedule isch
-                 INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-                 INNER JOIN cases c2 ON ip2.case_id = c2.id
-                 INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-                 WHERE pf3.patient_id = p.id
-                 AND ip2.status = 'active'
-                 AND isch.status IN ('pending', 'partial', 'overdue')
-                 AND (isch.amount - isch.paid_amount) > 0
-                 ORDER BY isch.due_date ASC, isch.installment_number ASC
-                 LIMIT 1) as next_installment_number,
-
-                {$nextInstallmentDueDateSql} as next_installment_due_date,
-
+                -- the day agreed for a case that is not on instalments
+                nd.next_normal_due_date,
+                COALESCE(nd.normal_due_amount, 0) as normal_due_amount,
                 NULLIF(LEAST(
-                    COALESCE({$normalDueDateSql}, '9999-12-31'),
-                    COALESCE({$nextInstallmentDueDateSql}, '9999-12-31')
+                    COALESCE(nd.next_normal_due_date, '9999-12-31'),
+                    COALESCE(pl.next_installment_due_date, '9999-12-31')
                 ), '9999-12-31') as next_due_date,
 
-                (SELECT GREATEST(isch.amount - isch.paid_amount, 0) FROM installment_schedule isch
-                 INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-                 INNER JOIN cases c2 ON ip2.case_id = c2.id
-                 INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-                 WHERE pf3.patient_id = p.id
-                 AND ip2.status = 'active'
-                 AND isch.status IN ('pending', 'partial', 'overdue')
-                 AND (isch.amount - isch.paid_amount) > 0
-                 ORDER BY isch.due_date ASC, isch.installment_number ASC
-                 LIMIT 1) as next_installment_amount,
-
-                (SELECT COUNT(*) FROM installment_schedule isch
-                 INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-                 INNER JOIN cases c2 ON ip2.case_id = c2.id
-                 INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-                 WHERE pf3.patient_id = p.id
-                 AND ip2.status = 'active'
-                 AND isch.status IN ('pending', 'partial', 'overdue')
-                 AND isch.due_date < CURDATE()) as overdue_installments,
-
-                COALESCE((SELECT SUM(GREATEST(isch.amount - isch.paid_amount, 0)) FROM installment_schedule isch
-                 INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-                 INNER JOIN cases c2 ON ip2.case_id = c2.id
-                 INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-                 WHERE pf3.patient_id = p.id
-                 AND ip2.status = 'active'
-                 AND isch.status IN ('pending', 'partial', 'overdue')
-                 AND isch.due_date < CURDATE()), 0) as overdue_installment_amount,
-
-                (SELECT COUNT(*) FROM installment_schedule isch
-                 INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-                 INNER JOIN cases c2 ON ip2.case_id = c2.id
-                 INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-                 WHERE pf3.patient_id = p.id
-                 AND ip2.status = 'active'
-                 AND isch.status IN ('pending', 'partial', 'overdue')
-                 AND (isch.amount - isch.paid_amount) > 0
-                 AND isch.due_date = CURDATE()) as due_today_installments,
-
-                (SELECT COUNT(*) FROM installment_schedule isch
-                 INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-                 INNER JOIN cases c2 ON ip2.case_id = c2.id
-                 INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-                 WHERE pf3.patient_id = p.id
-                 AND ip2.status = 'active'
-                 AND isch.status IN ('pending', 'partial', 'overdue')
-                 AND (isch.amount - isch.paid_amount) > 0
-                 AND isch.due_date > CURDATE()) as upcoming_installments,
-
-                -- Last call info
-                (SELECT cl.call_date FROM call_logs cl WHERE cl.patient_id = p.id ORDER BY cl.call_date DESC LIMIT 1) as last_call_date,
-                (SELECT cl.call_status FROM call_logs cl WHERE cl.patient_id = p.id ORDER BY cl.call_date DESC LIMIT 1) as last_call_status,
-                (SELECT cl.report_note FROM call_logs cl WHERE cl.patient_id = p.id ORDER BY cl.call_date DESC LIMIT 1) as last_call_note,
-                (SELECT cl.next_follow_up FROM call_logs cl WHERE cl.patient_id = p.id ORDER BY cl.call_date DESC LIMIT 1) as next_follow_up,
-                (SELECT cl.promised_amount FROM call_logs cl WHERE cl.patient_id = p.id AND cl.promised_date IS NOT NULL ORDER BY cl.call_date DESC LIMIT 1) as promised_amount,
-                (SELECT cl.promised_date FROM call_logs cl WHERE cl.patient_id = p.id AND cl.promised_date IS NOT NULL ORDER BY cl.call_date DESC LIMIT 1) as promised_date,
+                lc.call_date as last_call_date, lc.call_status as last_call_status,
+                lc.report_note as last_call_note, lc.next_follow_up,
+                pr.promised_amount, pr.promised_date, pr.call_date as promised_on,
                 p.debt_call_optout as call_optout,
                 (SELECT COUNT(*) FROM call_logs cl WHERE cl.patient_id = p.id) as total_calls
 
-                FROM patients p
-                LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-                WHERE (EXISTS (SELECT 1 FROM patient_folders pf WHERE pf.patient_id = p.id)
-                    OR EXISTS (SELECT 1 FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . "))){$doctorScopeSql}
-                HAVING total_debt > 0";
+                FROM " . PatientDebt::tableSql($doctorId) . " pd
+                INNER JOIN patients p ON p.id = pd.patient_id
+                LEFT JOIN (
+                    SELECT pf.patient_id, COUNT(DISTINCT ip.id) AS active_installments, SUM({$due}) AS plan_left,
+                           MIN(CASE WHEN {$due} > 0.009 THEN isch.due_date END) AS next_installment_due_date,
+                           SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN {$due} > 0.009 THEN isch.installment_number END
+                                ORDER BY isch.due_date, isch.installment_number), ',', 1) + 0 AS next_installment_number,
+                           SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN {$due} > 0.009 THEN {$due} END
+                                ORDER BY isch.due_date, isch.installment_number), ',', 1) + 0 AS next_installment_amount,
+                           SUM(isch.due_date < CURDATE() AND {$due} > 0.009) AS overdue_installments,
+                           SUM(CASE WHEN isch.due_date < CURDATE() THEN {$due} ELSE 0 END) AS overdue_installment_amount,
+                           SUM(isch.due_date = CURDATE() AND {$due} > 0.009) AS due_today_installments,
+                           SUM(isch.due_date > CURDATE() AND {$due} > 0.009) AS upcoming_installments
+                    FROM installment_plans ip
+                    INNER JOIN cases c ON c.id = ip.case_id
+                    INNER JOIN patient_folders pf ON pf.id = c.folder_id
+                    INNER JOIN installment_schedule isch ON isch.plan_id = ip.id
+                    WHERE ip.status = 'active'{$scope}
+                    GROUP BY pf.patient_id
+                ) pl ON pl.patient_id = p.id
+                LEFT JOIN (
+                    SELECT pf.patient_id, MIN(c.payment_due_date) AS next_normal_due_date, SUM(v.balance) AS normal_due_amount
+                    FROM cases c
+                    INNER JOIN patient_folders pf ON pf.id = c.folder_id
+                    INNER JOIN v_case_financial_summary v ON v.case_id = c.id
+                    WHERE c.payment_due_date IS NOT NULL AND v.balance >= 1{$scope}
+                      AND NOT EXISTS (SELECT 1 FROM installment_plans ip WHERE ip.case_id = c.id AND ip.status = 'active')
+                    GROUP BY pf.patient_id
+                ) nd ON nd.patient_id = p.id
+                LEFT JOIN call_logs lc ON lc.id = (SELECT cl.id FROM call_logs cl WHERE cl.patient_id = p.id
+                    ORDER BY cl.call_date DESC, cl.id DESC LIMIT 1)
+                LEFT JOIN call_logs pr ON pr.id = (SELECT cl.id FROM call_logs cl WHERE cl.patient_id = p.id AND cl.promised_date IS NOT NULL
+                    ORDER BY cl.call_date DESC, cl.id DESC LIMIT 1)
+                WHERE pd.total_debt > 0";
 
         if (!empty($search)) {
-            $sql .= " AND (p.full_name LIKE :search OR p.phone LIKE :search2 OR p.patient_code LIKE :search3)";
+            $sql .= " AND (p.full_name LIKE :search OR p.phone LIKE :search2 OR p.patient_code LIKE :search3 OR p.phone2 LIKE :search4)";
             $params['search'] = "%{$search}%";
             $params['search2'] = "%{$search}%";
             $params['search3'] = "%{$search}%";
+            $params['search4'] = "%{$search}%";
         }
 
         // Call filter
         if ($callFilter === 'not_called') {
-            $sql .= " AND (SELECT COUNT(*) FROM call_logs cl WHERE cl.patient_id = p.id) = 0";
+            $sql .= " AND lc.id IS NULL";
         } elseif ($callFilter === 'called_today') {
-            $sql .= " AND (SELECT MAX(cl.call_date) FROM call_logs cl WHERE cl.patient_id = p.id) >= CURDATE()";
+            $sql .= " AND lc.call_date >= CURDATE()";
         } elseif ($callFilter === 'overdue_call') {
-            $sql .= " AND (
-                (SELECT MAX(cl.call_date) FROM call_logs cl WHERE cl.patient_id = p.id) < DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-                OR (SELECT COUNT(*) FROM call_logs cl WHERE cl.patient_id = p.id) = 0
-            )";
+            $sql .= " AND (lc.id IS NULL OR lc.call_date < DATE_SUB(CURDATE(), INTERVAL 30 DAY))";
         } elseif ($callFilter === 'follow_up_today') {
-            $sql .= " AND (SELECT cl.next_follow_up FROM call_logs cl WHERE cl.patient_id = p.id ORDER BY cl.call_date DESC LIMIT 1) <= CURDATE()";
+            $sql .= " AND lc.next_follow_up <= CURDATE()";
         }
 
+        $onPlan = 'COALESCE(pl.plan_left, 0) > 0';
+        $offPlan = 'pd.total_debt - COALESCE(pl.plan_left, 0) > 0.009';
         if ($debtTypeFilter === 'installment') {
-            $sql .= " AND installment_debt > 0 AND normal_debt = 0";
+            $sql .= " AND {$onPlan} AND NOT ({$offPlan})";
         } elseif ($debtTypeFilter === 'normal') {
-            $sql .= " AND normal_debt > 0 AND installment_debt = 0";
+            $sql .= " AND NOT ({$onPlan})";
         } elseif ($debtTypeFilter === 'mixed') {
-            $sql .= " AND installment_debt > 0 AND normal_debt > 0";
+            $sql .= " AND {$onPlan} AND {$offPlan}";
         } elseif ($debtTypeFilter === 'has_installment') {
-            $sql .= " AND installment_debt > 0";
+            $sql .= " AND {$onPlan}";
         }
 
         if ($installmentDueFilter === 'overdue') {
-            $sql .= " AND overdue_installments > 0";
+            $sql .= ' AND pl.overdue_installments > 0';
         } elseif ($installmentDueFilter === 'today') {
-            $sql .= " AND due_today_installments > 0";
+            $sql .= ' AND pl.due_today_installments > 0';
         } elseif ($installmentDueFilter === 'upcoming') {
-            $sql .= " AND upcoming_installments > 0 AND overdue_installments = 0 AND due_today_installments = 0";
+            $sql .= ' AND pl.upcoming_installments > 0 AND pl.overdue_installments = 0 AND pl.due_today_installments = 0';
         }
 
         if (!empty($installmentDate)) {
@@ -310,8 +172,7 @@ class DebtCollection {
                 INNER JOIN patient_folders pf_date ON c_date.folder_id = pf_date.id
                 WHERE pf_date.patient_id = p.id
                 AND ip_date.status = 'active'
-                AND isch_date.status IN ('pending', 'partial', 'overdue')
-                AND (isch_date.amount - isch_date.paid_amount) > 0
+                AND " . Installment::rowDueSql('isch_date') . " > 0.009
                 AND isch_date.due_date = :installment_date
             )";
             $params['installment_date'] = $installmentDate;
@@ -326,7 +187,7 @@ class DebtCollection {
                     INNER JOIN v_case_financial_summary vcs_due_filter ON vcs_due_filter.case_id = c_due_filter.id
                     WHERE pf_due_filter.patient_id = p.id
                     AND c_due_filter.payment_due_date BETWEEN :normal_due_from AND :normal_due_to
-                    AND vcs_due_filter.balance > 0
+                    AND vcs_due_filter.balance >= 1
                     AND NOT EXISTS (
                         SELECT 1 FROM installment_plans ip_due_filter
                         WHERE ip_due_filter.case_id = c_due_filter.id AND ip_due_filter.status = 'active'
@@ -340,8 +201,7 @@ class DebtCollection {
                     INNER JOIN patient_folders pf_due_filter2 ON c_due_filter2.folder_id = pf_due_filter2.id
                     WHERE pf_due_filter2.patient_id = p.id
                     AND ip_due_filter2.status = 'active'
-                    AND isch_due_filter.status IN ('pending', 'partial', 'overdue')
-                    AND (isch_due_filter.amount - isch_due_filter.paid_amount) > 0
+                    AND " . Installment::rowDueSql('isch_due_filter') . " > 0.009
                     AND isch_due_filter.due_date BETWEEN :installment_due_from AND :installment_due_to
                 )
             )";
@@ -361,17 +221,26 @@ class DebtCollection {
             'next_due_date' => 'next_due_date'
         ];
         $orderCol = $sortMap[$sortBy] ?? 'total_debt';
-        $sql .= " ORDER BY {$orderCol} {$sortDir}";
+        $sql .= " ORDER BY {$orderCol} {$sortDir}, p.id";
 
         $rows = $this->db->fetchAll($sql, $params);
         $ids = array_column($rows, 'patient_id');
-        $details = $this->debtDetails($ids);
+        $details = $this->debtDetails($ids, $doctorId);
         $payments = $this->lastPayments($ids);
+        $billed = PatientDebt::billed($ids, $doctorId); // کۆی گشتی − دراوە = the debt, before any credit
         foreach ($rows as &$row) {
-            $row += $details[(int)$row['patient_id']] + $payments[(int)$row['patient_id']];
+            $id = (int)$row['patient_id'];
+            $row += ['total_amount' => $billed[$id]['total'], 'total_paid' => $billed[$id]['paid']] + $details[$id] + $payments[$id];
         }
         unset($row);
 
+        if (in_array($workFilter, ['done', 'open'], true)) {
+            $works = PatientDebt::workState($ids, $doctorId);
+            $rows = array_values(array_filter($rows, function ($r) use ($works, $workFilter) {
+                $w = $works[(int)$r['patient_id']];
+                return $w['works'] > 0 && ($w['done'] >= $w['works']) === ($workFilter === 'done');
+            }));
+        }
         $debtDoctorId = (int)$debtDoctorId;
         if ($debtDoctorId > 0) {
             $rows = array_values(array_filter($rows, fn($r) => isset($r['doctors'][$debtDoctorId])));
@@ -395,11 +264,13 @@ class DebtCollection {
      *                   (id 0: an X-ray no doctor of the clinic asked for)
      *   'works'      => [['date', 'no', 'doctor', 'debt', 'old']], oldest first
      *   'work_date'  => the oldest of those days, or null
-     *   'discount'   => taken off approved receipts   ┐ why کۆی گشتی − دراوە is
-     *   'unapproved' => on receipts not approved yet  ┘ more than ماوەی قەرز
+     *   'discount'   => taken off approved receipts (already out of the debt)
+     *   'unapproved' => on receipts not approved yet (not a debt yet)
      * ]
+     * قەرزی کۆن is on no receipt and no doctor, so it is not among these parts.
+     * $doctorId: only that doctor's own folders and X-rays, as in PatientDebt.
      */
-    public function debtDetails(array $patientIds): array {
+    public function debtDetails(array $patientIds, ?int $doctorId = null): array {
         $ids = array_values(array_unique(array_map('intval', $patientIds)));
         $out = array_fill_keys($ids, ['doctors' => [], 'works' => [], 'work_date' => null, 'discount' => 0.0, 'unapproved' => 0.0]);
         if (!$ids) return $out;
@@ -430,7 +301,7 @@ class DebtCollection {
                         FROM payment_allocations pa
                         INNER JOIN payments py ON py.id = pa.payment_id AND py.status = 'approved'
                         GROUP BY pa.invoice_id) ap ON ap.invoice_id = ci.id
-             WHERE pf.patient_id IN ($in) AND ci.accounting_status <> 'cancelled'
+             WHERE pf.patient_id IN ($in) AND ci.accounting_status <> 'cancelled'" . ($doctorId !== null ? " AND pf.doctor_id = {$doctorId}" : '') . "
              ORDER BY ci.case_id, ci.invoice_seq"
         );
         $seenCase = [];
@@ -460,8 +331,7 @@ class DebtCollection {
                     " . XrayManager::remainingAmountSql('xr', 'pxd') . " AS balance
              FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . "
              LEFT JOIN users u ON u.id = xr.requested_by AND u.role = 'doctor'
-             WHERE xr.patient_id IN ($in) AND xr.status = 'completed'
-               AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")"
+             WHERE xr.patient_id IN ($in) AND " . XrayManager::debtWhereSql('xr') . ($doctorId !== null ? " AND xr.requested_by = {$doctorId}" : '')
         );
         foreach ($xrays as $x) {
             if ((float)$x['balance'] <= 0.009) continue;
@@ -545,7 +415,7 @@ class DebtCollection {
 
         foreach ($this->db->fetchAll(
             "SELECT patient_id, MAX(COALESCE(paid_at, created_at)) AS day FROM xray_requests
-             WHERE patient_id IN ($in) AND status = 'completed' AND payment_status = 'paid' AND final_amount > 0
+             WHERE patient_id IN ($in) AND status <> 'cancelled' AND payment_status = 'paid' AND final_amount > 0
              GROUP BY patient_id"
         ) as $r) {
             $out[(int)$r['patient_id']]['last_payment_xray'] = $r['day'];
@@ -617,32 +487,55 @@ class DebtCollection {
     // ── Call queue priority (shared by page + API) ─────────────────────
 
     /**
+     * Did money come in after the promise was made? Early and part payments count:
+     * who paid something is not «بەڵێنی شکاو»; what is left goes on like any debt.
+     */
+    private static function paidSincePromise(array $d): bool {
+        $paid = (string)($d['last_payment_date'] ?? '');
+        if ($paid === '') {
+            return false;
+        }
+        if (substr($paid, 0, 10) >= substr((string)$d['promised_date'], 0, 10)) {
+            return true;
+        }
+        $made = (string)($d['promised_on'] ?? '');
+        if ($made === '') {
+            return false;
+        }
+        // Chair cash has a day but no time. On the day of the call itself it most
+        // likely came first (paid a part, promised the rest), so it keeps nothing.
+        return strlen($paid) > 10 && substr($paid, 11, 8) !== '00:00:00'
+            ? $paid > $made
+            : substr($paid, 0, 10) > substr($made, 0, 10);
+    }
+
+    /**
      * Patient promised to pay on a FUTURE date and hasn't paid yet:
      * they sit in the blue waiting list — no calls until the date arrives.
      */
     public static function isActivePromise(array $d) {
-        $today = date('Y-m-d');
         return !empty($d['promised_date'])
-            && substr($d['promised_date'], 0, 10) > $today
+            && substr($d['promised_date'], 0, 10) > date('Y-m-d')
             && $d['total_debt'] > 0
-            && (empty($d['last_payment_date']) || substr($d['last_payment_date'], 0, 10) < substr($d['promised_date'], 0, 10));
+            && !self::paidSincePromise($d);
     }
 
     /**
-     * The promised date passed, debt remains, and no payment came after it.
+     * The promised date passed, debt remains, and no payment came after the promise.
      */
     public static function isBrokenPromise(array $d) {
-        $today = date('Y-m-d');
         return !empty($d['promised_date'])
-            && substr($d['promised_date'], 0, 10) < $today
+            && substr($d['promised_date'], 0, 10) < date('Y-m-d')
             && $d['total_debt'] > 0
-            && (empty($d['last_payment_date']) || substr($d['last_payment_date'], 0, 10) < substr($d['promised_date'], 0, 10));
+            && !self::paidSincePromise($d);
     }
 
     /**
      * Who to call today, in order:
-     * 1 follow-up due · 2 broken promise · 3 overdue installments · 4 never called.
-     * 0 = not in the queue (opted out, waiting on an active promise, or nothing due).
+     * 1 follow-up due · 2 broken promise · 3 overdue installments · 4 never called ·
+     * 5 nobody answered last time · 6 the last call is more than 30 days old.
+     * 0 = not in the queue (opted out, waiting on an active promise or a follow-up
+     * day that has not come, or spoken to lately).
      */
     public static function callPriority(array $d) {
         $today = date('Y-m-d');
@@ -652,6 +545,11 @@ class DebtCollection {
         if (self::isBrokenPromise($d)) return 2;
         if (!empty($d['overdue_installments'])) return 3;
         if (empty($d['total_calls'])) return 4;
+        if (!empty($d['next_follow_up'])) return 0;
+        // A call nobody answered is not a call made: try again the next day.
+        $lastCall = substr((string)($d['last_call_date'] ?? ''), 0, 10);
+        if ($lastCall !== '' && $lastCall < $today && in_array($d['last_call_status'] ?? '', ['no_answer', 'busy'], true)) return 5;
+        if ($lastCall !== '' && $lastCall < date('Y-m-d', strtotime('-30 days'))) return 6;
         return 0;
     }
 
@@ -809,88 +707,39 @@ class DebtCollection {
      * Get statistics for dashboard
      */
     public function getStatistics() {
-        $stats = [];
+        $totals = PatientDebt::totals();
+        $debtors = 'SELECT pd.patient_id FROM ' . PatientDebt::tableSql() . ' pd WHERE pd.total_debt > 0';
+        $count = fn(string $sql) => (int)($this->db->fetch($sql)['n'] ?? 0);
 
-        // Total debtors (Task 15: repointed to the derived ledger view).
-        // Review fix (Finding 1): x-ray part uses the remaining-balance
-        // expression, not the frozen final_amount — otherwise a patient whose
-        // x-ray debt was fully collected via a partial-payment trail (still
-        // status 'debt'/'debt_approved' rows, but remaining_amount = 0) would
-        // wrongly still count as a debtor here.
-        // Post-merge follow-up #1: nets against patient_credits.balance so a
-        // patient fully covered by credit doesn't count here either — same
-        // rule as getDebtors()'s HAVING total_debt > 0, so this stat agrees
-        // with count($debtors) on the page.
-        $sql = "SELECT COUNT(DISTINCT p.id) as count FROM patients p
-                LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-                WHERE (" . $this->caseDebtSql() . " +
-                       COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-                       - COALESCE(pc.balance, 0)) > 0";
-        $stats['total_debtors'] = $this->db->fetch($sql)['count'] ?? 0;
+        // Money that came in on debts this month: every approved receipt of the
+        // counter, X-ray debts, and instalments of the old kind (without a receipt).
+        // patient_debt_payments is only the cover sheet of such receipts, so adding
+        // it here would count the same money twice.
+        $collected = 0.0;
+        foreach ([
+            "SELECT COALESCE(SUM(amount), 0) t FROM payments WHERE status = 'approved' AND payment_date >= :m",
+            'SELECT COALESCE(SUM(amount), 0) t FROM xray_debt_payments WHERE created_at >= :m',
+            'SELECT COALESCE(SUM(amount), 0) t FROM installment_payments WHERE payment_id IS NULL AND paid_at >= :m',
+        ] as $sql) {
+            try {
+                $collected += (float)$this->db->fetch($sql, ['m' => date('Y-m-01')])['t'];
+            } catch (Exception $e) { /* table optional */ }
+        }
 
-        // Called today
-        $sql = "SELECT COUNT(DISTINCT patient_id) as count FROM call_logs WHERE DATE(call_date) = CURDATE()";
-        $stats['called_today'] = $this->db->fetch($sql)['count'] ?? 0;
-
-        // Never called (Task 15: repointed to the derived ledger view; Finding
-        // 1 remaining-balance fix as above; post-merge follow-up #1 credit net).
-        $sql = "SELECT COUNT(DISTINCT p.id) as count FROM patients p
-                LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-                WHERE (" . $this->caseDebtSql() . " +
-                       COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-                       - COALESCE(pc.balance, 0)) > 0
-                AND NOT EXISTS (SELECT 1 FROM call_logs cl WHERE cl.patient_id = p.id)";
-        $stats['never_called'] = $this->db->fetch($sql)['count'] ?? 0;
-
-        // Follow-ups due today
-        $sql = "SELECT COUNT(DISTINCT cl.patient_id) as count
+        return [
+            'total_debtors' => $totals['patients'],
+            'total_debt' => $totals['total'],
+            'called_today' => $count('SELECT COUNT(DISTINCT patient_id) AS n FROM call_logs WHERE call_date >= CURDATE()'),
+            'never_called' => $count("SELECT COUNT(*) AS n FROM ({$debtors}) d
+                WHERE NOT EXISTS (SELECT 1 FROM call_logs cl WHERE cl.patient_id = d.patient_id)"),
+            'follow_ups_due' => $count("SELECT COUNT(DISTINCT cl.patient_id) AS n
                 FROM call_logs cl
-                INNER JOIN (SELECT patient_id, MAX(call_date) as max_date FROM call_logs GROUP BY patient_id) latest
+                INNER JOIN (SELECT patient_id, MAX(call_date) AS max_date FROM call_logs GROUP BY patient_id) latest
                     ON cl.patient_id = latest.patient_id AND cl.call_date = latest.max_date
-                WHERE cl.next_follow_up IS NOT NULL AND cl.next_follow_up <= CURDATE()";
-        $stats['follow_ups_due'] = $this->db->fetch($sql)['count'] ?? 0;
-
-        // Total outstanding debt: same net-of-credit formula as getDebtors()/
-        // debts.php, summed per patient (post-merge follow-up #1) so the stats
-        // bar agrees with the list. GREATEST(0, ...) floors each patient's own
-        // debt individually BEFORE the SUM — one patient's spare credit can
-        // never subsidize another patient's debt. Restricted to patients with
-        // any folder or x-ray debt row, same as getDebtors()'s outer WHERE, so
-        // this doesn't scan every patient in the clinic.
-        $sql = "SELECT COALESCE(SUM(GREATEST(0, d.case_debt + d.xray_debt - d.credit_balance)), 0) as total_debt
-                FROM (
-                    SELECT p.id,
-                           " . $this->caseDebtSql() . " as case_debt,
-                           COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0) as xray_debt,
-                           COALESCE(pc.balance, 0) as credit_balance
-                    FROM patients p
-                    LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-                    WHERE EXISTS (SELECT 1 FROM patient_folders pf WHERE pf.patient_id = p.id)
-                       OR EXISTS (SELECT 1 FROM xray_requests xr2 WHERE xr2.patient_id = p.id AND xr2.status = 'completed' AND xr2.payment_status IN (" . XrayManager::debtStatusSqlList() . "))
-                ) d";
-        $stats['total_debt'] = (float)($this->db->fetch($sql)['total_debt'] ?? 0);
-
-        // Money actually collected against debts this month (all three debt channels)
-        $monthStart = date('Y-m-01');
-        $collected = 0;
-        try {
-            $collected += (float)($this->db->fetch(
-                "SELECT COALESCE(SUM(amount),0) t FROM patient_debt_payments WHERE DATE(payment_date) >= :m", ['m' => $monthStart]
-            )['t'] ?? 0);
-        } catch (Exception $e) { /* table optional */ }
-        try {
-            $collected += (float)($this->db->fetch(
-                "SELECT COALESCE(SUM(amount),0) t FROM installment_payments WHERE DATE(paid_at) >= :m", ['m' => $monthStart]
-            )['t'] ?? 0);
-        } catch (Exception $e) { /* table optional */ }
-        try {
-            $collected += (float)($this->db->fetch(
-                "SELECT COALESCE(SUM(amount),0) t FROM xray_debt_payments WHERE DATE(created_at) >= :m", ['m' => $monthStart]
-            )['t'] ?? 0);
-        } catch (Exception $e) { /* table optional */ }
-        $stats['collected_month'] = $collected;
-
-        return $stats;
+                INNER JOIN ({$debtors}) d ON d.patient_id = cl.patient_id
+                WHERE cl.next_follow_up IS NOT NULL AND cl.next_follow_up <= CURDATE()"),
+            'collected_month' => $collected,
+        ];
     }
 
     /**

@@ -34,8 +34,8 @@ $sql = "SELECT
     c.status,
     c.total_amount,
     c.discount_amount,
-    c.paid_amount,
-    (c.total_amount - c.discount_amount - c.paid_amount) as remaining_amount,
+    COALESCE(fs.paid_amount, 0) as paid_amount,
+    COALESCE(fs.balance, 0) as remaining_amount,
     c.created_at,
     p.id as patient_id,
     p.full_name as patient_name,
@@ -46,6 +46,7 @@ FROM cases c
 INNER JOIN patient_folders pf ON c.folder_id = pf.id
 INNER JOIN patients p ON pf.patient_id = p.id
 INNER JOIN users u ON pf.doctor_id = u.id
+LEFT JOIN v_case_financial_summary fs ON fs.case_id = c.id
 WHERE 1=1";
 
 $params = [];
@@ -68,11 +69,11 @@ if ($status) {
 // Payment status filter
 if ($paymentStatus) {
     if ($paymentStatus === 'paid') {
-        $sql .= " AND (c.total_amount - c.discount_amount - c.paid_amount) <= 0";
+        $sql .= " AND COALESCE(fs.balance, 0) <= 0";
     } elseif ($paymentStatus === 'partial') {
-        $sql .= " AND c.paid_amount > 0 AND (c.total_amount - c.discount_amount - c.paid_amount) > 0";
+        $sql .= " AND COALESCE(fs.paid_amount, 0) > 0 AND COALESCE(fs.balance, 0) > 0";
     } elseif ($paymentStatus === 'unpaid') {
-        $sql .= " AND c.paid_amount = 0";
+        $sql .= " AND COALESCE(fs.paid_amount, 0) = 0";
     }
 }
 
@@ -249,11 +250,12 @@ $pagination = ob_get_clean();
 $statsSql = "SELECT
     COUNT(*) as total_invoices,
     COALESCE(SUM(c.total_amount - c.discount_amount), 0) as total_revenue,
-    COALESCE(SUM(c.paid_amount), 0) as total_paid,
-    COALESCE(SUM(c.total_amount - c.discount_amount - c.paid_amount), 0) as total_remaining
+    COALESCE(SUM(fs.paid_amount), 0) as total_paid,
+    COALESCE(SUM(fs.balance), 0) as total_remaining
 FROM cases c
 INNER JOIN patient_folders pf ON c.folder_id = pf.id
 INNER JOIN patients p ON pf.patient_id = p.id
+LEFT JOIN v_case_financial_summary fs ON fs.case_id = c.id
 WHERE 1=1";
 
 $statsParams = [];
@@ -273,11 +275,11 @@ if ($status) {
 
 if ($paymentStatus) {
     if ($paymentStatus === 'paid') {
-        $statsSql .= " AND (c.total_amount - c.discount_amount - c.paid_amount) <= 0";
+        $statsSql .= " AND COALESCE(fs.balance, 0) <= 0";
     } elseif ($paymentStatus === 'partial') {
-        $statsSql .= " AND c.paid_amount > 0 AND (c.total_amount - c.discount_amount - c.paid_amount) > 0";
+        $statsSql .= " AND COALESCE(fs.paid_amount, 0) > 0 AND COALESCE(fs.balance, 0) > 0";
     } elseif ($paymentStatus === 'unpaid') {
-        $statsSql .= " AND c.paid_amount = 0";
+        $statsSql .= " AND COALESCE(fs.paid_amount, 0) = 0";
     }
 }
 

@@ -11,6 +11,7 @@ require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/Folder.php';
+require_once __DIR__ . '/../classes/PatientDebt.php';
 
 $db = Database::getInstance();
 $auth = new Auth();
@@ -143,7 +144,15 @@ $financialStats = $db->fetch("SELECT
 $totalAmount = $financialStats['total_amount'];
 $paidAmount = $financialStats['paid_amount'];
 $discountAmount = $financialStats['discount_amount'];
-$remainingAmount = $totalAmount - $paidAmount - $discountAmount;
+// ماوە is the debt (PatientDebt): work not approved yet is in the total, not in the debt
+$remainingAmount = (float)$db->fetch(
+    "SELECT COALESCE(SUM(v.balance), 0) AS t
+     FROM v_case_financial_summary v
+     JOIN cases c ON c.id = v.case_id
+     JOIN patient_folders pf ON pf.id = c.folder_id {$statsWhere}",
+    $statsParams
+)['t'];
+$folderDebts = PatientDebt::byFolder(array_column($folders, 'id'));
 
 // Folder types for filter
 $folderTypes = [
@@ -857,7 +866,7 @@ require_once __DIR__ . '/../includes/header.php';
                 </thead>
                 <tbody>
                     <?php foreach ($folders as $index => $f): ?>
-                    <?php $remaining = $f['total_amount'] - $f['paid_amount'] - $f['discount_amount']; ?>
+                    <?php $remaining = $folderDebts[(int)$f['id']] ?? 0; ?>
                     <tr>
                         <td><?= ($page - 1) * $perPage + $index + 1 ?></td>
                         <td>

@@ -62,7 +62,7 @@ $totalDiscount = $totals['total_discount'];
 $totalRemaining = $totals['total_remaining'];
 
 // Get installment statistics
-$installmentStats = $installmentManager->getStatistics();
+$installmentStats = $installmentManager->getStatistics($doctorId);
 
 // Get status counts for filter chips (without date/payment filters)
 $baseFilters = ['doctor_id' => $doctorId];

@@ -27,7 +27,9 @@ $action = $_REQUEST['action'] ?? '';
 // Doctor isolation: every action here is keyed on patient_id and exposes
 // financial data. A doctor may only touch debt/credit/history for a patient
 // whose folders they own (financial data is never shared cross-doctor).
+$ownDoctorId = null;
 if ($auth->isRestrictedDoctor()) {
+    $ownDoctorId = (int)$currentUser['id']; // and of that patient, only his own work's debt
     $guardPatientId = intval($_REQUEST['patient_id'] ?? 0);
     AccessGuard::requirePatientWork($guardPatientId, true);
 }
@@ -53,7 +55,7 @@ try {
                 throw new Exception('ناسنامەی نەخۆش پێویستە');
             }
 
-            $summary = $debtPayment->getDebtSummary($patientId);
+            $summary = $debtPayment->getDebtSummary($patientId, $ownDoctorId);
             echo json_encode([
                 'success' => true,
                 'data' => $summary
@@ -72,7 +74,7 @@ try {
                 throw new Exception('بڕی پارە دەبێت گەورەتر بێت لە سفر');
             }
 
-            $preview = $debtPayment->previewDistribution($patientId, $amount);
+            $preview = $debtPayment->previewDistribution($patientId, $amount, $ownDoctorId);
             echo json_encode([
                 'success' => true,
                 'data' => $preview
@@ -101,6 +103,15 @@ try {
             $validMethods = ['cash', 'card', 'transfer', 'other'];
             if (!in_array($paymentMethod, $validMethods)) {
                 $paymentMethod = 'cash';
+            }
+
+            // Money above the debt is custody (ئامانەت), and only ئامانەت keeps it in
+            // the cashbox: here it would become a balance the day's cash never shows.
+            $payable = $debtPayment->payableTotal($patientId);
+            if ($amount > $payable + 0.009) {
+                throw new Exception($payable > 0.009
+                    ? 'لێرە تەنها تا ' . number_format($payable) . ' وەردەگیرێت. ئەگەر نەخۆشەکە زیاتری دا، زیادەکە بە «ئامانەت» وەربگرە'
+                    : 'ئەم نەخۆشە هیچ قەرزێکی نییە کە لێرە وەربگیرێت');
             }
 
             $result = $debtPayment->distributePayment(

@@ -75,22 +75,34 @@ if ($doctorFilter) {
         ['start' => $start, 'end' => $end]);
 }
 
+// The receipts' ledger, exactly as patients/report.php shows it.
 $newFolders = $db->fetchAll(
-    "SELECT pf.id, pf.folder_name, pf.total_amount, pf.paid_amount, pf.discount_amount, pf.created_at,
+    "SELECT pf.id, pf.folder_name, pf.created_at,
+            COALESCE(fl.total_invoiced, 0) AS total_amount, COALESCE(fl.paid_amount, 0) AS paid_amount,
+            COALESCE(fl.total_discount, 0) AS discount_amount, COALESCE(fl.balance, 0) AS remaining_amount,
             p.full_name AS patient_name, p.patient_code, u.full_name AS doctor_name
      FROM patient_folders pf
      INNER JOIN patients p ON pf.patient_id = p.id
      LEFT JOIN users u    ON pf.doctor_id   = u.id
+     LEFT JOIN (
+        SELECT c.folder_id, SUM(fs.total_invoiced) AS total_invoiced, SUM(fs.total_discount) AS total_discount,
+               SUM(fs.paid_amount) AS paid_amount, SUM(fs.balance) AS balance
+        FROM cases c JOIN v_case_financial_summary fs ON fs.case_id = c.id
+        GROUP BY c.folder_id
+     ) fl ON fl.folder_id = pf.id
      WHERE pf.created_at BETWEEN :start AND :end {$doctorWhere}
      ORDER BY pf.created_at DESC", $baseP);
 
 $newCases = $db->fetchAll(
-    "SELECT c.id, c.case_number, c.case_name, c.total_amount, c.paid_amount, c.discount_amount, c.created_at,
+    "SELECT c.id, c.case_number, c.case_name, c.created_at,
+            COALESCE(fs.total_invoiced, 0) AS total_amount, COALESCE(fs.paid_amount, 0) AS paid_amount,
+            COALESCE(fs.total_discount, 0) AS discount_amount, COALESCE(fs.balance, 0) AS remaining_amount,
             p.full_name AS patient_name, p.patient_code, u.full_name AS doctor_name
      FROM cases c
      INNER JOIN patient_folders pf ON c.folder_id = pf.id
      INNER JOIN patients p         ON pf.patient_id = p.id
      LEFT JOIN users u             ON pf.doctor_id  = u.id
+     LEFT JOIN v_case_financial_summary fs ON fs.case_id = c.id
      WHERE c.created_at BETWEEN :start AND :end {$doctorWhere}
      ORDER BY c.created_at DESC", $baseP);
 
@@ -117,9 +129,9 @@ $payments = $db->fetchAll(
      ORDER BY pay.created_at DESC", $baseP);
 
 // Totals
-$sumFolders = ['total'=>0,'paid'=>0,'disc'=>0];
+$sumFolders = ['total'=>0,'paid'=>0,'disc'=>0,'rem'=>array_sum(array_column($newFolders, 'remaining_amount'))];
 foreach ($newFolders as $f) { $sumFolders['total'] += (float)$f['total_amount']; $sumFolders['paid'] += (float)$f['paid_amount']; $sumFolders['disc'] += (float)$f['discount_amount']; }
-$sumCases = ['total'=>0,'paid'=>0,'disc'=>0];
+$sumCases = ['total'=>0,'paid'=>0,'disc'=>0,'rem'=>array_sum(array_column($newCases, 'remaining_amount'))];
 foreach ($newCases as $c) { $sumCases['total'] += (float)$c['total_amount']; $sumCases['paid'] += (float)$c['paid_amount']; $sumCases['disc'] += (float)$c['discount_amount']; }
 $sumTreatments = ['final'=>0];
 foreach ($treatments as $t) $sumTreatments['final'] += (float)$t['final_price'];
@@ -128,7 +140,7 @@ foreach ($payments as $pay) {
     $sumPayments['total'] += (float)$pay['amount'];
     if (in_array($pay['status'], ['approved','completed'], true)) $sumPayments['approved'] += (float)$pay['amount'];
 }
-$remaining = $sumFolders['total'] - $sumFolders['paid'] - $sumFolders['disc'];
+$remaining = $sumFolders['rem'];
 
 $doctorName = '';
 if ($doctorFilter) { $dd = $db->fetch("SELECT full_name FROM users WHERE id=?", [$doctorFilter]); $doctorName = $dd['full_name'] ?? ''; }
@@ -209,7 +221,7 @@ if (empty($newPatients)) {
 
 // New folders
 if ($show('folders')) {
-$html .= '<h3>فایلی نوێ ('. count($newFolders) .') <span class="sum">کۆی: '. number_format($sumFolders['total']) .' · وەرگیراو: '. number_format($sumFolders['paid']) .' · داشکاندن: '. number_format($sumFolders['disc']) .' · ماوە: '. number_format($sumFolders['total']-$sumFolders['paid']-$sumFolders['disc']) .'</span></h3>';
+$html .= '<h3>فایلی نوێ ('. count($newFolders) .') <span class="sum">کۆی: '. number_format($sumFolders['total']) .' · وەرگیراو: '. number_format($sumFolders['paid']) .' · داشکاندن: '. number_format($sumFolders['disc']) .' · ماوە: '. number_format($sumFolders['rem']) .'</span></h3>';
 if (empty($newFolders)) {
     $html .= '<div class="empty">هیچ فایلێکی نوێ دروست نەکراوە</div>';
 } else {
@@ -225,7 +237,7 @@ if (empty($newFolders)) {
         <th style="width:5%">کات</th>
     </tr></thead><tbody>';
     foreach ($newFolders as $i => $f) {
-        $rem = (float)$f['total_amount'] - (float)$f['paid_amount'] - (float)$f['discount_amount'];
+        $rem = (float)$f['remaining_amount'];
         $html .= '<tr>
             <td>'. ($i+1) .'</td>
             <td style="text-align:start;"><strong>'. htmlspecialchars($f['patient_name']) .'</strong></td>
@@ -243,7 +255,7 @@ if (empty($newFolders)) {
         <td>'. number_format($sumFolders['total']) .'</td>
         <td class="amt-orange">'. number_format($sumFolders['disc']) .'</td>
         <td class="amt-green">'. number_format($sumFolders['paid']) .'</td>
-        <td class="amt-red">'. number_format($sumFolders['total']-$sumFolders['paid']-$sumFolders['disc']) .'</td>
+        <td class="amt-red">'. number_format($sumFolders['rem']) .'</td>
         <td></td>
     </tr>';
     $html .= '</tbody></table>';
@@ -268,7 +280,7 @@ if (empty($newCases)) {
         <th style="width:8%">ماوە</th>
     </tr></thead><tbody>';
     foreach ($newCases as $i => $c) {
-        $rem = (float)$c['total_amount'] - (float)$c['paid_amount'] - (float)$c['discount_amount'];
+        $rem = (float)$c['remaining_amount'];
         $html .= '<tr>
             <td>'. ($i+1) .'</td>
             <td style="text-align:start;"><strong>'. htmlspecialchars($c['patient_name']) .'</strong></td>
@@ -286,7 +298,7 @@ if (empty($newCases)) {
         <td>'. number_format($sumCases['total']) .'</td>
         <td class="amt-orange">'. number_format($sumCases['disc']) .'</td>
         <td class="amt-green">'. number_format($sumCases['paid']) .'</td>
-        <td class="amt-red">'. number_format($sumCases['total']-$sumCases['paid']-$sumCases['disc']) .'</td>
+        <td class="amt-red">'. number_format($sumCases['rem']) .'</td>
     </tr>';
     $html .= '</tbody></table>';
 }

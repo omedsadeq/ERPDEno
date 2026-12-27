@@ -45,7 +45,7 @@ $totalDiscount = $totals['total_discount'];
 $totalRemaining = $totals['total_remaining'];
 
 // Get installment statistics
-$installmentStats = $installmentManager->getStatistics();
+$installmentStats = $installmentManager->getStatistics($doctorId);
 
 // Count by status
 $openCount = $caseManager->count(['status' => 'open', 'doctor_id' => $doctorId]);

@@ -1168,9 +1168,11 @@ class ApprovalReversal
                     'reject_reason' => 'سڕدرایەوە: ' . $reason,
                 ];
             }
+            // The row is locked, and taking the receipts back may itself have opened
+            // a finished plan again, so either running status is the one expected.
             $stmt = $this->db->update('installment_plans', $changes,
-                'id = :w_id AND status = :w_expected',
-                ['w_id' => $id, 'w_expected' => $locked['status']]
+                "id = :w_id AND status IN ('active','completed')",
+                ['w_id' => $id]
             );
             if ($stmt->rowCount() !== 1) {
                 throw new RuntimeException('دۆخی پلانەکە گۆڕاوە — پەڕەکە نوێ بکەرەوە');

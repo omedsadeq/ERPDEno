@@ -900,7 +900,7 @@ function viewInvoiceDetails(caseId) {
 }
 
 function displayInvoiceDetails(invoice) {
-    const remaining = invoice.total_amount - invoice.paid_amount - invoice.discount_amount;
+    const remaining = Number(invoice.remaining) || 0; // the ledger's, like the list
 
     let html = `
         <div class="receipt-info">

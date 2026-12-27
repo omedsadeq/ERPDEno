@@ -356,6 +356,9 @@ table.ledger-t .n{text-align:left;direction:ltr;font-variant-numeric:tabular-num
         <div class="stat-tile" style="border-right-color:#ff8c00;"><div class="st-icon" style="background:#fff4ce;color:#ff8c00;"><i class="fas fa-hourglass-half"></i></div><div><div class="st-num"><?= ps_nf($summary['pending_requests']) ?></div><div class="st-label">داواکاری چاوەڕوان</div></div></div>
         <div class="stat-tile" style="border-right-color:#5c2d91;"><div class="st-icon" style="background:#eee6fa;color:#5c2d91;"><i class="fas fa-x-ray"></i></div><div><div class="st-num"><?= ps_nf($summary['xray_outstanding']) ?></div><div class="st-label">قەرزی ئیکسڕەی</div></div></div>
         <div class="stat-tile" style="border-right-color:#00695c;"><div class="st-icon" style="background:#e0f2f1;color:#00695c;"><i class="fas fa-calendar-alt"></i></div><div><div class="st-num"><?= ps_nf($summary['installment_remaining']) ?></div><div class="st-label">ماوەی قیستەکان</div></div></div>
+        <?php if ($summary['opening'] > 0.009): ?>
+        <div class="stat-tile" style="border-right-color:#7a4a12;"><div class="st-icon" style="background:#f6ecdf;color:#7a4a12;"><i class="fas fa-history"></i></div><div><div class="st-num"><?= ps_nf($summary['opening']) ?></div><div class="st-label">قەرزی کۆن (پێش سیستەم)</div></div></div>
+        <?php endif; ?>
         <?php if ($canAct): ?>
         <div class="stat-tile" style="border-right-color:#107c10;"><div class="st-icon" style="background:#dff6dd;color:#107c10;"><i class="fas fa-wallet"></i></div><div><div class="st-num"><?= ps_nf($summary['credit']) ?></div><div class="st-label">باڵانسی متمانە</div></div></div>
         <div class="stat-tile" style="border-right-color:#a11d28;"><div class="st-icon" style="background:#fdebed;color:#a11d28;"><i class="fas fa-exclamation-triangle"></i></div><div><div class="st-num"><?= ps_nf($summary['net_debt']) ?></div><div class="st-label">کۆی قەرزی خاڵص</div></div></div>

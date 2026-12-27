@@ -1387,7 +1387,7 @@ if ($isAdmin) {
                         <span><i class="far fa-calendar-xmark"></i><?= date('Y/m/d', strtotime($inst['due_date'])) ?></span>
                     </div>
                 </div>
-                <b class="dx-amount dx-amount--due"><?= number_format($inst['amount'] - $inst['paid_amount']) ?></b>
+                <b class="dx-amount dx-amount--due"><?= number_format($inst['due_left']) ?></b>
             </div>
             <?php endforeach; ?>
             <?php foreach (array_slice($upcomingInstallments ?? [], 0, 5) as $inst): ?>
@@ -1397,7 +1397,7 @@ if ($isAdmin) {
                     <span class="dx-name"><?= htmlspecialchars($inst['patient_name']) ?></span>
                     <div class="dx-sub"><span><i class="far fa-calendar"></i><?= date('Y/m/d', strtotime($inst['due_date'])) ?> — ئەم هەفتەیە</span></div>
                 </div>
-                <b class="dx-amount"><?= number_format($inst['amount']) ?></b>
+                <b class="dx-amount"><?= number_format($inst['due_left']) ?></b>
             </div>
             <?php endforeach; ?>
         </div>

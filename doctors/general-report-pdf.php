@@ -72,13 +72,20 @@ $sql = "SELECT u.id AS doctor_id,
                u.room_number,
                COALESCE(u.commission_rate, 0) AS commission_rate,
                COUNT(DISTINCT pf.id) AS folder_count,
-               COALESCE(SUM(pf.total_amount), 0)    AS total_amount,
-               COALESCE(SUM(pf.discount_amount), 0) AS discount_amount,
-               COALESCE(SUM(pf.paid_amount), 0)     AS paid_amount,
+               COALESCE(SUM(fl.total_invoiced), 0) AS total_amount,
+               COALESCE(SUM(fl.total_discount), 0) AS discount_amount,
+               COALESCE(SUM(fl.paid_amount), 0)    AS paid_amount,
                COALESCE(SUM(pp.prior_paid), 0)      AS prior_paid,
-               COALESCE(SUM(pf.total_amount - pf.paid_amount - pf.discount_amount), 0) AS remaining
+               COALESCE(SUM(fl.balance), 0)        AS remaining
         FROM users u
         LEFT JOIN patient_folders pf ON u.id = pf.doctor_id AND {$where}
+        LEFT JOIN (
+            -- the receipts' ledger, the same money every debt is read from
+            SELECT c.folder_id, SUM(v.total_invoiced) AS total_invoiced, SUM(v.total_discount) AS total_discount,
+                   SUM(v.paid_amount) AS paid_amount, SUM(v.balance) AS balance
+            FROM cases c JOIN v_case_financial_summary v ON v.case_id = c.id
+            GROUP BY c.folder_id
+        ) fl ON fl.folder_id = pf.id
         LEFT JOIN (
             SELECT c.folder_id,
                    SUM(LEAST(GREATEST(0, ci.total_amount - ci.discount_amount), GREATEST(0, COALESCE(ci.prior_paid_amount, 0)))) AS prior_paid

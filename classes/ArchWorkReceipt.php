@@ -242,6 +242,10 @@ class ArchWorkReceipt
         if ($paid > $debtBefore + 0.009) {
             return ['success' => false, 'message' => 'بڕی دراو ناتوانێت لە قەرزی ماوە زیاتر بێت'];
         }
+        // Part of a debt may sit on no receipt (قەرزی کۆن); money can't be booked on it here.
+        if ($paid > 0.009 && $paid > ($payable = (new DebtPayment())->payableTotal((int)$patient['id'])) + 0.009) {
+            return ['success' => false, 'message' => 'لەم قەرزە تەنها ' . number_format($payable) . ' لێرە وەردەگیرێت'];
+        }
         $method = in_array($method, ['cash', 'card', 'transfer', 'other'], true) ? $method : 'cash';
 
         $paymentId = null;

@@ -24,6 +24,7 @@ require_once __DIR__ . '/../../classes/CaseManager.php';
 require_once __DIR__ . '/../../classes/Folder.php';
 require_once __DIR__ . '/../../classes/Payment.php';
 require_once __DIR__ . '/../../classes/XrayManager.php';
+require_once __DIR__ . '/../../classes/PatientDebt.php';
 
 $db = Database::getInstance();
 
@@ -128,8 +129,10 @@ $corruptedFolder = $db->fetch('SELECT total_amount, paid_amount, discount_amount
 $t->assertEqualsMoney(999999, $corruptedFolder['paid_amount'], 'fixture sanity: folder mirror now carries the corrupted case value');
 
 // ================================================================
-// Every repointed reader must now report the LEDGER number (40000 case
-// part; 60000 with the 20000 x-ray debt added), NOT the mirror's.
+// Every repointed reader must now report the LEDGER number, NOT the mirror's:
+// 40000 of the case where only the case is asked for, and the patient's one
+// debt (PatientDebt: 40000 case + 20000 x-ray − 15000 credit = 45000)
+// everywhere a patient's debt is shown.
 // ================================================================
 
 // -- PatientFinance / views (Task 2/9/10 — never read the mirror at all) --
@@ -146,13 +149,13 @@ $t->assertEqualsMoney(60000, $caseAView['paid_amount'], 'v_case_financial_summar
 
 // -- classes/Patient.php (Task 15 Step 2) --
 $byId = $patientObj->getById($pat);
-$t->assertEqualsMoney(40000, $byId['total_debt'], 'Patient::getById total_debt (case-only) reads the ledger, not the mirror');
+$t->assertEqualsMoney(45000, $byId['total_debt'], 'Patient::getById total_debt is the one debt number, from the ledger and not the mirror');
 
 $stats = $patientObj->getStatistics($pat);
-$t->assertEqualsMoney(40000, $stats['total_debt'], 'Patient::getStatistics total_debt reads the ledger, not the mirror (was RED pre-repoint)');
+$t->assertEqualsMoney(45000, $stats['total_debt'], 'Patient::getStatistics total_debt is the same number');
 
 $statsForDoc = $patientObj->getStatisticsForDoctor($pat, $doc);
-$t->assertEqualsMoney(40000, $statsForDoc['total_debt'], 'Patient::getStatisticsForDoctor total_debt reads the ledger, not the mirror');
+$t->assertEqualsMoney(45000, $statsForDoc['total_debt'], 'Patient::getStatisticsForDoctor total_debt is the same number for the only doctor of the patient');
 
 $foreignDoc = fx_user('doctor');
 $statsForeign = $patientObj->getStatisticsForDoctor($pat, $foreignDoc);
@@ -160,7 +163,7 @@ $t->assertEqualsMoney(0, $statsForeign['total_debt'], 'Patient::getStatisticsFor
 
 $allRows = $patientObj->getAll(1, 50, $patientCode);
 $t->assertSame(1, count($allRows), 'Patient::getAll search finds exactly the fixture patient');
-$t->assertEqualsMoney(60000, $allRows[0]['total_debt'], 'Patient::getAll total_debt = ledger case_balance (40000) + canonical xray debt (20000)');
+$t->assertEqualsMoney(45000, $allRows[0]['total_debt'], 'Patient::getAll total_debt = 40000 case + 20000 xray - 15000 credit');
 
 $countAll = $patientObj->count($patientCode);
 $t->assertSame(1, (int)$countAll, 'Patient::count search finds exactly the fixture patient');
@@ -178,7 +181,7 @@ $t->assertSame(1, (int)$countWithDebtFilter, 'count() has_debt=1 filter (view-so
 // explicit watch-out: "keep the doctor-scoping and search filters working").
 $docPatients = $patientObj->getDoctorPatients($doc, 1, 50, $patientCode);
 $t->assertSame(1, count($docPatients), 'getDoctorPatients search finds exactly the fixture patient for the owning doctor');
-$t->assertEqualsMoney(40000, $docPatients[0]['total_debt'] ?? -1, 'getDoctorPatients total_debt (case-only, doctor-scoped) reads the ledger');
+$t->assertEqualsMoney(45000, $docPatients[0]['total_debt'] ?? -1, 'getDoctorPatients total_debt is the same number for the owning doctor');
 $docPatientsFiltered = $patientObj->getDoctorPatients($doc, 1, 50, $patientCode, ['has_debt' => '1']);
 $t->assertSame(1, count($docPatientsFiltered), 'getDoctorPatients search+has_debt filter (view-sourced) still finds the patient');
 $docPatientsForeign = $patientObj->getDoctorPatients($foreignDoc, 1, 50, $patientCode);
@@ -187,7 +190,7 @@ $t->assertSame(0, count($docPatientsForeign), 'getDoctorPatients: a doctor who o
 // -- Global aggregates (delta, per XrayDebtTest.php's pattern — other test
 // files' fixtures share this database) --
 $t->assertEqualsMoney($countWithDebtBefore + 1, $patientObj->countPatientsWithDebt(), 'countPatientsWithDebt: this patient now counted via the ledger view');
-$t->assertEqualsMoney($totalDebtAmountBefore + 40000, $patientObj->getTotalDebtAmount(), 'getTotalDebtAmount: +40000 ledger case debt, not the corrupted mirror');
+$t->assertEqualsMoney($totalDebtAmountBefore + 45000, $patientObj->getTotalDebtAmount(), 'getTotalDebtAmount: +45000, this patient\'s one debt number, not the corrupted mirror');
 
 // -- classes/DebtCollection.php (Task 15 Step 2) --
 // Post-merge follow-up #1: getDebtors() now nets total_debt against
@@ -250,39 +253,15 @@ $exportDebtsPagePattern = $db->fetch(
 );
 $t->assertEqualsMoney(40000, $exportDebtsPagePattern['folder_debt'], 'api/export-debts.php pattern: folder_debt from the view ignores the corrupted mirror');
 
-// Review fix (Finding 4): api/export-debts.php's total_debt column now nets
-// against patient_credits and uses the Finding-1 x-ray remaining expression
-// exactly like debts.php — same formula, so it must agree with debts.php's
-// total_debt (and PatientFinance's net_debt) for the same patient, not the
-// old gross figure the export used to compute independently.
-$exportDebtsTotalDebtSql =
-    "SELECT GREATEST(0, COALESCE(vfs.case_balance, 0)
-         + COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-         - COALESCE(pc.balance, 0)) as total_debt
-     FROM patients p
-     LEFT JOIN v_patient_financial_summary vfs ON vfs.patient_id = p.id
-     LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-     WHERE p.id = ?";
+// debts.php and api/export-debts.php read the same shared table (PatientDebt),
+// so the list, the export and the pay window cannot say different numbers.
+$exportDebtsTotalDebtSql = 'SELECT COALESCE(pd.total_debt, 0) AS total_debt FROM patients p
+     LEFT JOIN ' . PatientDebt::tableSql() . ' pd ON pd.patient_id = p.id WHERE p.id = ?';
 $exportDebtsTotalDebt = $db->fetch($exportDebtsTotalDebtSql, [$pat]);
 $t->assertEqualsMoney(45000, $exportDebtsTotalDebt['total_debt'], 'api/export-debts.php pattern: total_debt nets against patient_credits (Finding 4) — agrees with debts.php, not the old gross figure');
 $t->assertEqualsMoney($pf->summary($pat)['net_debt'], $exportDebtsTotalDebt['total_debt'], 'api/export-debts.php total_debt agrees exactly with PatientFinance net_debt for the same patient');
 
-// debts.php pattern (review follow-up fix): total_debt = GREATEST(0, case
-// balance + xray debt - patient_credits.balance), the exact formula now in
-// debts.php's SQL — must agree with PatientFinance's net_debt (45000) for
-// the same patient, not the old gross 60000. The x-ray part uses
-// XrayManager::remainingAmountSql()/remainingAmountJoinSql() (Finding 1) —
-// no partial x-ray collection exists in this fixture, so it evaluates
-// identically to a bare final_amount sum here, but this keeps the pattern a
-// true mirror of debts.php's actual SQL rather than a stale duplicate of it.
-$debtsPagePatternSql =
-    "SELECT GREATEST(0, COALESCE(vfs.case_balance, 0) +
-         COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-         - COALESCE(pc.balance, 0)) as total_debt
-     FROM patients p
-     LEFT JOIN v_patient_financial_summary vfs ON vfs.patient_id = p.id
-     LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-     WHERE p.id = ?";
+$debtsPagePatternSql = $exportDebtsTotalDebtSql;
 $debtsPagePattern = $db->fetch($debtsPagePatternSql, [$pat]);
 $t->assertEqualsMoney(45000, $debtsPagePattern['total_debt'], 'debts.php pattern: total_debt nets against patient_credits (review fix) — agrees with PatientFinance net_debt, not the old gross 60000');
 $t->assertEqualsMoney($pf->summary($pat)['net_debt'], $debtsPagePattern['total_debt'], 'debts.php total_debt agrees exactly with api/patient-debt.php (PatientFinance net_debt) for the same patient');

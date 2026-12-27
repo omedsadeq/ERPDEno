@@ -22,56 +22,45 @@ if ($auth->isRestrictedDoctor()) {
 
 // Filters
 $status = $_GET['status'] ?? '';
+if (!in_array($status, ['', 'pending', 'overdue', 'this_week', 'upcoming'], true)) {
+    $status = '';
+}
 $search = trim($_GET['search'] ?? '');
-$dateFrom = $_GET['date_from'] ?? '';
-$dateTo = $_GET['date_to'] ?? '';
 $page = max(1, intval($_GET['page'] ?? 1));
+$payError = '';
 
 // Handle actions
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     Csrf::require();
-    $action = $_POST['action'];
-
-    if ($action === 'pay_installment' && $isAdmin) {
-        $scheduleId = intval($_POST['schedule_id']);
-        $amount = floatval($_POST['amount']);
-        $paymentMethod = $_POST['payment_method'] ?? 'cash';
-        $notes = trim($_POST['notes'] ?? '');
-
-        $result = $installmentManager->payInstallment($scheduleId, $amount, $currentUser['id']);
+    if ($_POST['action'] === 'pay_installment' && $isAdmin) {
+        $result = $installmentManager->payInstallment(
+            intval($_POST['schedule_id'] ?? 0),
+            floatval($_POST['amount'] ?? 0),
+            $currentUser['id'],
+            $_POST['payment_method'] ?? 'cash',
+            $_POST['notes'] ?? ''
+        );
         if ($result['success']) {
-            header('Location: ' . APP_URL . '/installments.php?paid=1');
+            header('Location: ' . APP_URL . '/installments.php?paid=' . (int)$result['payment_id'] . ($status !== '' ? '&status=' . $status : ''));
             exit;
         }
+        $payError = $result['message'] ?? 'پارەدانەکە تۆمار نەکرا';
     }
 }
 
-// Get statistics
-$stats = $installmentManager->getStatistics();
+// Older plans are lined up once with what their receipt really says is owed.
+$installmentManager->refreshStale();
 
-// Get installments based on filter (pass doctor filter for non-admins)
-if ($status === 'overdue') {
-    $installments = $installmentManager->getOverdue($doctorFilter);
-} elseif ($status === 'upcoming') {
-    $installments = $installmentManager->getUpcoming(30, $doctorFilter);
-} elseif ($status === 'this_week') {
-    $installments = $installmentManager->getUpcoming(7, $doctorFilter);
-} else {
-    $installments = $installmentManager->getActivePlans($page, ITEMS_PER_PAGE, $doctorFilter);
-}
-
-// Apply search filter
-if (!empty($search)) {
-    $installments = array_filter($installments, function($item) use ($search) {
-        return stripos($item['patient_name'], $search) !== false ||
-               stripos($item['patient_phone'], $search) !== false ||
-               stripos($item['case_number'], $search) !== false;
-    });
-}
-
-// Get overdue count (also filtered by doctor for non-admins)
+$stats = $installmentManager->getStatistics($doctorFilter);
 $overdueCount = count($installmentManager->getOverdue($doctorFilter));
 $upcomingWeekCount = count($installmentManager->getUpcoming(7, $doctorFilter));
+$pendingCount = count($installmentManager->getPendingPlans($doctorFilter));
+
+$installments = $installmentManager->listFor($status, $search, $doctorFilter);
+$listCount = count($installments);
+$totalPages = max(1, (int)ceil($listCount / ITEMS_PER_PAGE));
+$page = min($page, $totalPages);
+$installments = array_slice($installments, ($page - 1) * ITEMS_PER_PAGE, ITEMS_PER_PAGE);
 ?>
 
 <style>
@@ -418,8 +407,15 @@ $upcomingWeekCount = count($installmentManager->getUpcoming(7, $doctorFilter));
 }
 </style>
 
-<?php if (isset($_GET['paid'])): ?>
-<div class="alert alert-success" data-auto-hide><i class="fas fa-check-circle alert-icon"></i> پارەدان بە سەرکەوتوویی تۆمارکرا!</div>
+<?php if ($payError !== ''): ?>
+<div class="alert alert-error"><i class="fas fa-exclamation-circle alert-icon"></i> <?= htmlspecialchars($payError) ?></div>
+<?php elseif (isset($_GET['paid'])): ?>
+<div class="alert alert-success">
+    <i class="fas fa-check-circle alert-icon"></i> پارەدان بە سەرکەوتوویی تۆمارکرا.
+    <?php if ((int)$_GET['paid'] > 1): ?>
+    <a href="<?= APP_URL ?>/cases/voucher.php?payment=<?= (int)$_GET['paid'] ?>" target="_blank" style="font-weight:700;">قەبزەکە چاپ بکە</a>
+    <?php endif; ?>
+</div>
 <?php endif; ?>
 
 <?php
@@ -466,6 +462,13 @@ $installmentTotalsRow = '
             <span class="chip-badge"><?= $overdueCount ?></span>
             <?php endif; ?>
         </a>
+        <a href="?status=pending" class="filter-chip <?= $status === 'pending' ? 'active' : '' ?>" title="ئەو پلانانەی دکتۆر ناردوونی و هێشتا ژمێریار پەسەندی نەکردوون">
+            <i class="fas fa-hourglass-half"></i>
+            چاوەڕوانی پەسەندکردن
+            <?php if ($pendingCount > 0): ?>
+            <span class="chip-badge"><?= $pendingCount ?></span>
+            <?php endif; ?>
+        </a>
     </div>
 
     <form method="GET" action="">
@@ -478,7 +481,7 @@ $installmentTotalsRow = '
                 <input type="text"
                        name="search"
                        class="filter-control-installments"
-                       placeholder="گەڕان بە ناو، ژمارە مۆبایل، کەیس..."
+                       placeholder="گەڕان بە ناو، مۆبایل، کۆدی نەخۆش یان ژمارەی کەیس..."
                        value="<?= htmlspecialchars($search) ?>">
             </div>
             <button type="submit" class="btn btn-primary" style="padding: 8px 16px; font-size: 13px; border-radius: 8px; font-weight: 600;">
@@ -495,18 +498,34 @@ $installmentTotalsRow = '
         <h3>هیچ قیستێک نەدۆزرایەوە</h3>
         <p>هیچ قیستێک بۆ ئەم فلتەرە نییە</p>
     </div>
-<?php elseif ($status === 'overdue' || $status === 'upcoming' || $status === 'this_week'): ?>
-    <!-- Individual Installments Table -->
+<?php else:
+    $listTitle = [
+        '' => ['fa-file-invoice-dollar', 'پلانەکانی قیستبەندی'],
+        'overdue' => ['fa-calendar-alt', 'قیستەکانی دواکەوتوو'],
+        'this_week' => ['fa-calendar-alt', 'قیستەکانی ئەم هەفتەیە'],
+        'upcoming' => ['fa-calendar-alt', 'قیستەکانی داهاتوو'],
+        'pending' => ['fa-hourglass-half', 'ئەو پلانانەی چاوەڕوانی پەسەندکردنی ژمێریارن'],
+    ][$status];
+    $listHeads = [
+        '' => ['کۆی گشتی', 'پێشەکی', 'ژمارەی قیست', 'کۆی دراو', 'ماوە', 'قیستی داهاتوو', 'پێشکەوتن', 'کردار'],
+        'pending' => ['پێشنیاری دکتۆر', 'ژمارەی قیست', 'قەرزی ئێستا', 'بۆ پەسەندکردن', 'ڕۆژی ناردن', 'کردار'],
+    ][$status] ?? ['قیست #', 'بڕ', 'دراوە', 'ماوە', 'بەرواری دوا', 'دۆخ', 'کردار'];
+    ?>
     <div class="panel">
         <div class="panel-header">
             <h3 class="panel-title">
-                <i class="fas fa-calendar-alt"></i>
-                <?php if ($status === 'overdue'): ?>قیستەکانی دواکەوتوو
-                <?php elseif ($status === 'this_week'): ?>قیستەکانی ئەم هەفتەیە
-                <?php else: ?>قیستەکانی داهاتوو<?php endif; ?>
+                <i class="fas <?= $listTitle[0] ?>"></i>
+                <?= $listTitle[1] ?>
             </h3>
         </div>
         <div class="panel-body">
+            <?php if ($status === 'pending'): ?>
+            <p style="margin:0 0 10px;font-size:12px;color:#616161;line-height:1.8;">
+                دکتۆر ئەم پلانانەی ناردووە و هێشتا کاریان پێ نەکراوە. لەوکاتەوە لەوانەیە پارە وەرگیرابێت یان داشکاندن کرابێت،
+                بۆیە ستوونی «بۆ پەسەندکردن» ئەو ژمارەیە دەنووسێت کە لەگەڵ قەرزی ئێستای نەخۆش یەک دەگرێتەوە.
+                <?php if ($canSeeAccounting): ?><a href="<?= APP_URL ?>/accountant/approval-center.php" style="font-weight:700;">چوون بۆ ناوەندی پەسەندکردن</a><?php endif; ?>
+            </p>
+            <?php endif; ?>
             <div class="table-container">
                 <table class="installments-table">
                     <thead>
@@ -514,191 +533,23 @@ $installmentTotalsRow = '
                             <th>نەخۆش</th>
                             <th>دکتۆر</th>
                             <th>کەیس</th>
-                            <th>قیست #</th>
-                            <th>بڕ</th>
-                            <th>دراوە</th>
-                            <th>ماوە</th>
-                            <th>بەرواری دوا</th>
-                            <th>دۆخ</th>
-                            <th>کردار</th>
+                            <?php foreach ($listHeads as $head): ?><th><?= $head ?></th><?php endforeach; ?>
                         </tr>
                     </thead>
                     <tbody>
-                        <?php foreach ($installments as $inst):
-                            $remaining = $inst['amount'] - $inst['paid_amount'];
-                            $dueDate = strtotime($inst['due_date']);
-                            $today = strtotime(date('Y-m-d'));
-                            $isOverdue = $dueDate < $today;
-                            $daysUntil = ceil(($dueDate - $today) / 86400);
-                        ?>
-                        <tr>
-                            <td>
-                                <a href="<?= APP_URL ?>/patients/view.php?id=<?= $inst['patient_id'] ?? '' ?>" class="patient-name-cell">
-                                    <?= htmlspecialchars($inst['patient_name']) ?>
-                                </a>
-                            </td>
-                            <td>
-                                <span style="font-weight: 600; color: #546e7a;">
-                                    <?php if (!empty($inst['doctor_name'])): ?>
-                                        <i class="fas fa-user-md" style="font-size: 10px; margin-left: 4px;"></i>
-                                        <?= htmlspecialchars($inst['doctor_name']) ?>
-                                    <?php else: ?>
-                                        -
-                                    <?php endif; ?>
-                                </span>
-                            </td>
-                            <td>
-                                <a href="<?= APP_URL ?>/cases/view.php?id=<?= $inst['case_id'] ?? '' ?>" class="case-link-cell">
-                                    <?= htmlspecialchars($inst['case_number']) ?>
-                                </a>
-                            </td>
-                            <td>
-                                <span class="badge badge-blue">#<?= $inst['installment_number'] ?></span>
-                            </td>
-                            <td>
-                                <span class="amount-cell-installment total"><?= number_format($inst['amount']) ?></span>
-                            </td>
-                            <td>
-                                <span class="amount-cell-installment paid"><?= number_format($inst['paid_amount']) ?></span>
-                            </td>
-                            <td>
-                                <span class="amount-cell-installment remaining"><?= number_format($remaining) ?></span>
-                            </td>
-                            <td>
-                                <span style="color: <?= $isOverdue ? '#f44336' : '#757575' ?>; font-weight: 600;">
-                                    <?= date('Y-m-d', $dueDate) ?>
-                                    <?php if ($daysUntil > 0): ?>
-                                        <small style="display: block; font-size: 10px; color: #4caf50;"><?= $daysUntil ?> ڕۆژ ماوە</small>
-                                    <?php elseif ($daysUntil < 0): ?>
-                                        <small style="display: block; font-size: 10px; color: #f44336;"><?= abs($daysUntil) ?> ڕۆژ دواکەوتوو</small>
-                                    <?php endif; ?>
-                                </span>
-                            </td>
-                            <td>
-                                <span class="badge <?= $isOverdue ? 'badge-red' : 'badge-green' ?>">
-                                    <?= $isOverdue ? 'دواکەوتوو' : 'چاوەڕوان' ?>
-                                </span>
-                            </td>
-                            <td>
-                                <div style="display: flex; gap: 4px; justify-content: center;">
-                                    <?php if ($isAdmin && $remaining > 0): ?>
-                                    <button class="btn btn-sm btn-success" onclick="payInstallment(<?= $inst['id'] ?>, <?= $remaining ?>, '<?= htmlspecialchars($inst['patient_name']) ?>', <?= $inst['installment_number'] ?>)" title="دانی پارە">
-                                        <i class="fas fa-money-bill-wave"></i>
-                                    </button>
-                                    <?php endif; ?>
-                                    <button class="btn btn-sm btn-info" onclick="viewPlanDetails(<?= $inst['plan_id'] ?? 0 ?>)" title="وردەکاری پلان">
-                                        <i class="fas fa-info-circle"></i>
-                                    </button>
-                                </div>
-                            </td>
-                        </tr>
-                        <?php endforeach; ?>
+                        <?php require __DIR__ . '/includes/installment-rows.php'; ?>
                     </tbody>
-                    <tfoot><?= sprintf($installmentTotalsRow, 10) ?></tfoot>
+                    <tfoot><?= sprintf($installmentTotalsRow, count($listHeads) + 3) ?></tfoot>
                 </table>
             </div>
-        </div>
-    </div>
-<?php else: ?>
-    <!-- Plans Table -->
-    <div class="panel">
-        <div class="panel-header">
-            <h3 class="panel-title">
-                <i class="fas fa-file-invoice-dollar"></i>
-                پلانەکانی قیستبەندی
-            </h3>
-        </div>
-        <div class="panel-body">
-            <div class="table-container">
-                <table class="installments-table">
-                    <thead>
-                        <tr>
-                            <th>نەخۆش</th>
-                            <th>دکتۆر</th>
-                            <th>کەیس</th>
-                            <th>کۆی گشتی</th>
-                            <th>پێشەکی</th>
-                            <th>ژمارەی قیست</th>
-                            <th>کۆی دراو</th>
-                            <th>ماوە</th>
-                            <th>پێشکەوتن</th>
-                            <th>دۆخ</th>
-                            <th>کردار</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php foreach ($installments as $plan):
-                            $paidCount = $plan['paid_count'] ?? 0;
-                            // total_paid from getActivePlans = installment_schedule paid only (excludes down payment)
-                            $schedulePaid = (float)($plan['total_paid'] ?? 0);
-                            $downPayment  = (float)($plan['down_payment'] ?? 0);
-                            $totalPaid    = $downPayment + $schedulePaid;                 // actual money collected
-                            $remaining    = max(0, (float)$plan['total_amount'] - $totalPaid);
-                            $progress     = $plan['total_amount'] > 0 ? min(100, ($totalPaid / $plan['total_amount']) * 100) : 0;
-                        ?>
-                        <tr>
-                            <td>
-                                <a href="<?= APP_URL ?>/patients/view.php?id=<?= $plan['patient_id'] ?? '' ?>" class="patient-name-cell">
-                                    <?= htmlspecialchars($plan['patient_name']) ?>
-                                </a>
-                            </td>
-                            <td>
-                                <span style="font-weight: 600; color: #546e7a;">
-                                    <?php if (!empty($plan['doctor_name'])): ?>
-                                        <i class="fas fa-user-md" style="font-size: 10px; margin-left: 4px;"></i>
-                                        <?= htmlspecialchars($plan['doctor_name']) ?>
-                                    <?php else: ?>
-                                        -
-                                    <?php endif; ?>
-                                </span>
-                            </td>
-                            <td>
-                                <a href="<?= APP_URL ?>/cases/view.php?id=<?= $plan['case_id'] ?>" class="case-link-cell">
-                                    <?= htmlspecialchars($plan['case_number']) ?>
-                                </a>
-                            </td>
-                            <td>
-                                <span class="amount-cell-installment total"><?= number_format($plan['total_amount']) ?></span>
-                            </td>
-                            <td>
-                                <span class="amount-cell-installment"><?= number_format($plan['down_payment']) ?></span>
-                            </td>
-                            <td>
-                                <span style="font-weight: 600;"><?= $plan['number_of_installments'] ?> مانگ</span>
-                            </td>
-                            <td>
-                                <span class="amount-cell-installment paid"><?= number_format($totalPaid) ?></span>
-                            </td>
-                            <td>
-                                <span class="amount-cell-installment remaining"><?= number_format(max(0, $remaining)) ?></span>
-                            </td>
-                            <td class="progress-cell">
-                                <div class="progress-mini">
-                                    <div class="progress-mini-fill" style="width: <?= min(100, $progress) ?>%"></div>
-                                </div>
-                                <div class="progress-text"><?= round($progress) ?>% (<?= $paidCount ?>/<?= $plan['number_of_installments'] ?>)</div>
-                            </td>
-                            <td>
-                                <span class="badge <?= $plan['status'] === 'active' ? 'badge-green' : 'badge-blue' ?>">
-                                    <?= $plan['status'] === 'active' ? 'چالاک' : 'تەواوبوو' ?>
-                                </span>
-                            </td>
-                            <td>
-                                <div style="display: flex; gap: 4px; justify-content: center;">
-                                    <a href="<?= APP_URL ?>/cases/view.php?id=<?= $plan['case_id'] ?>" class="btn btn-sm btn-primary" title="بینینی کەیس">
-                                        <i class="fas fa-eye"></i>
-                                    </a>
-                                    <button class="btn btn-sm btn-info" onclick="viewPlanDetails(<?= $plan['id'] ?>)" title="وردەکاری قیستەکان">
-                                        <i class="fas fa-list-alt"></i>
-                                    </button>
-                                </div>
-                            </td>
-                        </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                    <tfoot><?= sprintf($installmentTotalsRow, 11) ?></tfoot>
-                </table>
+            <?php if ($totalPages > 1): ?>
+            <div id="installmentPages" style="display:flex;gap:6px;justify-content:center;flex-wrap:wrap;margin-top:12px;">
+                <?php for ($i = 1; $i <= $totalPages; $i++): ?>
+                <a href="?<?= htmlspecialchars(http_build_query(array_filter(['status' => $status, 'search' => $search, 'page' => $i]))) ?>"
+                   class="filter-chip <?= $i === $page ? 'active' : '' ?>"><?= $i ?></a>
+                <?php endfor; ?>
             </div>
+            <?php endif; ?>
         </div>
     </div>
 <?php endif; ?>
@@ -802,18 +653,18 @@ function viewPlanDetails(planId) {
 
 function displayPlanDetails(data) {
     const content = document.getElementById('planDetailsContent');
-    const progress = data.total_amount > 0 ? ((data.total_paid / data.total_amount) * 100).toFixed(1) : 0;
+    const progress = data.progress;
 
     let html = `
         <!-- Patient Info Header -->
         <div style="background: linear-gradient(135deg, var(--win-accent, #0078d4) 0%, var(--win-accent-dark, #005a9e) 100%); color: white; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px;">
             <div style="display: flex; align-items: center; gap: 10px;">
                 <div style="width: 36px; height: 36px; background: rgba(255,255,255,0.2); border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 16px;">
-                    ${data.patient_name.charAt(0)}
+                    ${escapeText(data.patient_name.charAt(0))}
                 </div>
                 <div>
-                    <h3 style="margin: 0 0 2px; font-size: 17px; font-weight: 600;">${data.patient_name}</h3>
-                    <p style="margin: 0; opacity: 0.9; font-size: 13px;">${data.case_number}</p>
+                    <h3 style="margin: 0 0 2px; font-size: 17px; font-weight: 600;">${escapeText(data.patient_name)}</h3>
+                    <p style="margin: 0; opacity: 0.9; font-size: 13px;">${escapeText(data.case_number)}</p>
                 </div>
             </div>
         </div>
@@ -836,6 +687,10 @@ function displayPlanDetails(data) {
                 <div style="font-size: 11px; color: var(--text-secondary); margin-top: 2px;"></div>
             </div>
         </div>
+
+        ${data.waived > 0 ? `<div style="background: rgba(97,97,97,0.08); border-radius: 6px; padding: 8px 12px; margin-bottom: 12px; font-size: 12px; color: var(--text-secondary);">
+            ${formatNumber(data.waived)} لەم پلانەدا لابراوە، چونکە داشکاندن کراوە یان نرخەکە کەم بووەتەوە. نەخۆش پێویست ناکات بیدات.
+        </div>` : ''}
 
         <!-- Progress Bar -->
         <div style="background: var(--surface-card); border: 1px solid var(--stroke-subtle); border-radius: 6px; padding: 10px; margin-bottom: 16px;">
@@ -874,14 +729,17 @@ function displayPlanDetails(data) {
     `;
 
     data.schedule.forEach((sch, index) => {
-        const remaining = sch.amount - sch.paid_amount;
+        const remaining = sch.remaining;
         const statusConfig = {
             'pending': { label: 'چاوەڕوان', color: '#ff8c00', bg: 'rgba(255, 140, 0, 0.1)' },
             'paid': { label: 'دراوە', color: '#107c10', bg: 'rgba(16, 124, 16, 0.1)' },
             'partial': { label: 'بەشێک', color: '#0078d4', bg: 'rgba(0, 120, 212, 0.1)' },
-            'overdue': { label: 'دواکەوتوو', color: '#d13438', bg: 'rgba(209, 52, 56, 0.1)' }
+            'overdue': { label: 'دواکەوتوو', color: '#d13438', bg: 'rgba(209, 52, 56, 0.1)' },
+            'skipped': { label: 'لەسەری نەماوە', color: '#616161', bg: 'rgba(97, 97, 97, 0.12)' }
         };
-        const status = statusConfig[sch.status] || { label: sch.status, color: '#666', bg: '#f0f0f0' };
+        const status = sch.status === 'partial' && sch.is_overdue
+            ? { ...statusConfig.overdue, label: 'دواکەوتوو (بەشێکی دراوە)' }
+            : statusConfig[sch.status] || { label: sch.status, color: '#666', bg: '#f0f0f0' };
         const rowBg = index % 2 === 0 ? 'var(--surface-card)' : 'var(--fill-subtle)';
 
         html += `
@@ -907,6 +765,12 @@ function displayPlanDetails(data) {
     `;
 
     content.innerHTML = html;
+}
+
+function escapeText(text) {
+    const box = document.createElement('div');
+    box.textContent = text ?? '';
+    return box.innerHTML;
 }
 
 function formatNumber(num) {
@@ -974,72 +838,27 @@ function formatNumber(num) {
         });
     }
 
-    // Update UI with search results
-    function updateUI(data) {
-        // Update table body
-        const tableBody = document.querySelector('.installments-table tbody');
-        if (tableBody) {
-            tableBody.innerHTML = data.html;
-        } else {
-            // Handle empty state - replace entire panel/empty-state
-            const panel = document.querySelector('.panel, .empty-state-installments');
-            if (panel) {
-                if (data.html.includes('empty-state-installments')) {
-                    panel.outerHTML = data.html;
-                } else {
-                    // Rebuild the panel structure
-                    const status = getCurrentStatus();
-                    let title = 'پلانەکانی قیستبەندی';
-                    if (status === 'overdue') title = 'قیستەکانی دواکەوتوو';
-                    else if (status === 'this_week') title = 'قیستەکانی ئەم هەفتەیە';
-                    else if (status === 'upcoming') title = 'قیستەکانی داهاتوو';
-
-                    panel.outerHTML = `
-                        <div class="panel">
-                            <div class="panel-header">
-                                <h3 class="panel-title">
-                                    <i class="fas fa-calendar-alt"></i>
-                                    ${title}
-                                </h3>
-                            </div>
-                            <div class="panel-body">
-                                <div class="table-container">
-                                    <table class="installments-table">
-                                        <thead>${document.querySelector('.installments-table thead').innerHTML}</thead>
-                                        <tbody>${data.html}</tbody>
-                                    </table>
-                                </div>
-                            </div>
-                        </div>
-                    `;
-                }
-            }
-        }
-
-        // Update statistics
-        if (data.statistics) {
-            updateStatistics(data.statistics);
-        }
-
-        // Remove loading state
-        removeLoadingState();
+    function pageUrl(status, search) {
+        const params = new URLSearchParams();
+        if (status) params.set('status', status);
+        if (search) params.set('search', search);
+        return '?' + params.toString();
     }
 
-    // Update statistics cards
-    function updateStatistics(stats) {
-        const statsMap = [
-            { selector: '.stat-card-installment.stat-blue .stat-value-installment', value: stats.activePlans },
-            { selector: '.stat-card-installment.stat-orange .stat-value-installment', value: formatNumber(stats.totalRemaining) },
-            { selector: '.stat-card-installment.stat-red .stat-value-installment', value: formatNumber(stats.overdueAmount) },
-            { selector: '.stat-card-installment.stat-green .stat-value-installment', value: formatNumber(stats.dueThisMonth) }
-        ];
+    // Update UI with search results
+    function updateUI(data) {
+        const tableBody = document.querySelector('.installments-table tbody');
+        const isEmpty = data.html.includes('empty-state-installments');
+        const pages = document.getElementById('installmentPages');
+        if (pages) pages.style.display = 'none'; // the live search lists every match
 
-        statsMap.forEach(stat => {
-            const element = document.querySelector(stat.selector);
-            if (element) {
-                element.textContent = stat.value;
-            }
-        });
+        if (tableBody) {
+            tableBody.innerHTML = isEmpty ? `<tr><td colspan="12">${data.html}</td></tr>` : data.html;
+        } else if (!isEmpty) {
+            // The page opened without a table: open it again with this search in it.
+            window.location.href = pageUrl(getCurrentStatus(), searchInput.value.trim());
+        }
+        removeLoadingState();
     }
 
     // Show loading state
@@ -1068,7 +887,7 @@ function formatNumber(num) {
         if (tableBody) {
             tableBody.innerHTML = `
                 <tr>
-                    <td colspan="10" style="text-align: center; padding: 40px; color: #d13438;">
+                    <td colspan="12" style="text-align: center; padding: 40px; color: #d13438;">
                         <i class="fas fa-exclamation-triangle" style="font-size: 32px; margin-bottom: 10px; display: block;"></i>
                         ${message}
                     </td>
@@ -1099,21 +918,13 @@ function formatNumber(num) {
     // Attach event listener
     searchInput.addEventListener('input', handleSearch);
 
-    // Handle filter chip clicks to preserve search
-    document.querySelectorAll('.filter-chip').forEach(chip => {
+    // A tab keeps the search that is typed
+    document.querySelectorAll('.filter-chips .filter-chip').forEach(chip => {
         chip.addEventListener('click', function(e) {
             const searchTerm = searchInput.value.trim();
             if (searchTerm.length > 0) {
                 e.preventDefault();
-                const href = this.getAttribute('href');
-                const newStatus = href.includes('status=') ? href.split('status=')[1] : '';
-
-                // Update URL without reload
-                const newUrl = newStatus ? `?status=${newStatus}` : '?';
-                window.history.pushState({}, '', newUrl);
-
-                // Perform search with new status
-                performSearch(searchTerm);
+                window.location.href = pageUrl(new URLSearchParams(this.getAttribute('href').slice(1)).get('status'), searchTerm);
             }
         });
     });

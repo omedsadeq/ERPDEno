@@ -113,7 +113,7 @@ function patients_list_row(array $p, int $no, bool $restricted, array $o): strin
         . '<td class="c-phone' . ($phone === '' ? ' is-empty' : '') . '" data-label="مۆبایل">'
         .     ($phone !== '' ? '<a href="tel:' . rawurlencode($phone) . '" dir="ltr">' . $m($phone) . '</a>' : $dash) . '</td>'
         . '<td class="c-folders pl-num' . ($folders === null ? ' is-empty' : '') . '" data-label="دۆسیە">' . ($folders === null ? $dash : $folders) . '</td>'
-        . '<td class="c-debt' . ($debt > 0 ? '' : ' is-empty') . '" data-label="قەرز">' . ($debt > 0 ? '<b class="pl-debt">' . number_format($debt) . '</b>' : $dash) . '</td>'
+        . '<td class="c-debt' . ($debt > 0 ? '' : ' is-empty') . '" data-label="قەرز">' . ($debt > 0 ? '<b class="pl-debt" title="' . $e(PatientDebt::partsText($p)) . '">' . number_format($debt) . '</b>' : $dash) . '</td>'
         . '<td class="c-date' . ($created === '' ? ' is-empty' : '') . '" data-label="تۆمارکردن">' . ($created !== '' ? $created : $dash) . '</td>'
         . '<td class="c-act"><div class="pl-actions">' . $act . '</div></td>'
         . '</tr>';

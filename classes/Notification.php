@@ -790,12 +790,14 @@ class Notification {
                 return [];
             }
 
+            require_once __DIR__ . '/Installment.php';
             $row = $this->db->fetch(
                 "SELECT
-                    SUM(CASE WHEN due_date = CURDATE() THEN 1 ELSE 0 END) AS due_today,
-                    SUM(CASE WHEN due_date < CURDATE() THEN 1 ELSE 0 END) AS overdue
-                 FROM installment_schedule
-                 WHERE status IN ('pending', 'partial')"
+                    SUM(CASE WHEN isch.due_date = CURDATE() THEN 1 ELSE 0 END) AS due_today,
+                    SUM(CASE WHEN isch.due_date < CURDATE() THEN 1 ELSE 0 END) AS overdue
+                 FROM installment_schedule isch
+                 JOIN installment_plans ip ON ip.id = isch.plan_id AND ip.status = 'active'
+                 WHERE " . Installment::rowDueSql('isch') . " > 0.009"
             );
             $dueToday = (int)($row['due_today'] ?? 0);
             $overdue = (int)($row['overdue'] ?? 0);

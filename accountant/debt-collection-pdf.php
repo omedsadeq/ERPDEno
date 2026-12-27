@@ -70,7 +70,7 @@ $doctorName = $doctorFilter > 0
 if ($doctorName === null) {
     $doctorFilter = 0;
 }
-$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter);
+$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter, (string)($_GET['work'] ?? ''));
 if ($dcDoctorId !== null || $doctorFilter) {
     // One doctor's list: the figures on top are that list's, not the whole clinic's.
     $stats = [
@@ -193,7 +193,7 @@ if (empty($debtors)) {
                 . ($moreWorks > 0 ? '<br>+' . $moreWorks . ' وەسڵی تر' : '') . '</span>';
         }
         $totalNote = $debtor['discount'] > 0.009
-            ? '<br><span style="font-size:9px;color:#666;">داشکاندن: ' . number_format($debtor['discount']) . '</span>' : '';
+            ? '<br><span style="font-size:9px;color:#666;">دوای داشکاندنی ' . number_format($debtor['discount']) . '</span>' : '';
         if ($debtor['unapproved'] > 0.009) {
             $totalNote .= '<br><span style="font-size:9px;color:#666;">پەسەندنەکراو: ' . number_format($debtor['unapproved']) . '</span>';
         }
@@ -219,7 +219,8 @@ if (empty($debtors)) {
                 <td style="direction:ltr;text-align:right;">' . htmlspecialchars($debtor['phone'] ?? '') . '</td>
                 <td>' . number_format($debtor['total_amount']) . $totalNote . '</td>
                 <td class="amount-green">' . number_format($debtor['total_paid']) . '</td>
-                <td class="amount-red">' . number_format($debtor['total_debt']) . '</td>
+                <td class="amount-red">' . number_format($debtor['total_debt'])
+                    . (($parts = PatientDebt::partsText($debtor)) !== '' ? '<br><span style="font-size:9px;color:#666;font-weight:normal;">' . $parts . '</span>' : '') . '</td>
                 <td>' . $lastPayment . '</td>
                 <td style="font-size:10px;">' . $callStatusLabel . '</td>
                 <td style="font-size:10px;">' . htmlspecialchars($note) . '</td>

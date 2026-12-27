@@ -176,8 +176,10 @@ $t->assertSame(2, $totalPendingRows, 'two independent pending rows coexist: one 
 // Approving BOTH books correctly: the installment one increments
 // installment_payments / the plan totals (Payment::approve, classes/Payment.php:369-377
 // applies a payment_type 'installment' approval to the case's active plan via
-// Installment::applyFlexibleToPlan()); the cash one settles the case ledger
-// and must NOT touch the plan.
+// Installment::applyFlexibleToPlan()); the cash one settles the case ledger and
+// is not an instalment receipt — but it pays the same debt, so what is left on
+// the plan goes down with it. (It used to stay on the instalments, and the
+// patient was asked for the same money a second time.)
 $beforePlanSummary = $inst->getPlanSummary($planId);
 $approveInst = $p->approve($secondPendingId, $acct);
 $t->assertTrue(!empty($approveInst['success']), 'approving the installment request succeeds: ' . ($approveInst['message'] ?? ''));
@@ -197,9 +199,16 @@ $approveCash = $p->approve($cashPendingId, $acct);
 $t->assertTrue(!empty($approveCash['success']), 'approving the separate cash request also succeeds: ' . ($approveCash['message'] ?? ''));
 $afterCashPlanSummary = $inst->getPlanSummary($planId);
 $t->assertEqualsMoney(
-    (float)$afterPlanSummary['total_paid'], (float)$afterCashPlanSummary['total_paid'],
-    'approving the cash-type request does NOT change the plan totals — it is not an installment payment'
+    (float)$afterPlanSummary['remaining_balance'] - 15000, (float)$afterCashPlanSummary['remaining_balance'],
+    'the cash paid on the same receipt comes off what is left on the plan'
 );
+$t->assertEqualsMoney(
+    (float)$afterPlanSummary['total_paid'] + 15000, (float)$afterCashPlanSummary['total_paid'],
+    'and the instalments show it as paid'
+);
+$t->assertSame(0, (int)$db->fetch(
+    'SELECT COUNT(*) c FROM installment_payments WHERE payment_id = ?', [$cashPendingId]
+)['c'], 'but it is not written as an instalment receipt: money is booked once');
 
 // ── Part 3: pending-plan visibility — data layer only ──────────────────
 // UI markup isn't unit-testable here; this covers the DATA the page must

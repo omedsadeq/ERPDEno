@@ -995,7 +995,6 @@ function invoice_locked_message() {
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     Csrf::require();
     $action = $_POST['action'];
-    $caseRemaining = (float)$case['total_amount'] - (float)$case['paid_amount'] - (float)$case['discount_amount'];
 
     if ($action === 'admin_correct_invoice') {
         if (!$isAdmin) case_view_fail($caseId, 'دەستکاریکردن تەنها بۆ ئەدمینە');
@@ -1320,7 +1319,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             if (!$schedOwner || (int)$schedOwner['case_id'] !== (int)$caseId) {
                 case_view_fail($caseId, 'ئەم قیستە سەر بەم کەیسە نییە');
             }
-            $result = $installmentManager->payInstallment($scheduleId, $amount, $currentUser['id']);
+            $result = $installmentManager->payInstallment($scheduleId, $amount, $currentUser['id'],
+                $_POST['payment_method'] ?? 'cash', $_POST['notes'] ?? '');
         } else {
             // UNIFIED PAYMENT ENGINE: directPayment handles payment + auto-allocation internally
             $data = [
@@ -4736,6 +4736,11 @@ $caseStatusLabel = ['open' => 'کراوە', 'pending' => 'چاوەڕوان', 'cl
                     <span class="ch-stat-label"><i class="fas fa-calculator"></i> کۆی گشتی</span>
                     <span class="ch-stat-value" data-case-bind="total_amount"><?= number_format($doctorFinancialSummary['total_invoiced']) ?></span>
                 </div>
+                <?php // With it کۆ − داشکاندن − دراو is the number under ماوە; hidden while there is none. ?>
+                <div class="ch-stat"<?= $doctorFinancialSummary['total_discount'] > 0.009 ? '' : ' style="display:none"' ?>>
+                    <span class="ch-stat-label"><i class="fas fa-tag"></i> داشکاندن</span>
+                    <span class="ch-stat-value" data-case-bind="discount_amount"><?= number_format($doctorFinancialSummary['total_discount']) ?></span>
+                </div>
                 <div class="ch-stat ch-stat--paid">
                     <span class="ch-stat-label"><i class="fas fa-check-circle"></i> پارەی دراو</span>
                     <span class="ch-stat-value" data-case-bind="paid_amount"><?= number_format($doctorFinancialSummary['paid']) ?></span>
@@ -5489,6 +5494,13 @@ body.has-bulk-bar .page-content { padding-bottom: 76px; }
                                 — پێشەکی پێشنیارکراو: <strong><?= number_format($pendingOrRejectedPlan['proposed_down_payment']) ?></strong>
                                 — دەستپێک: <?= htmlspecialchars($pendingOrRejectedPlan['start_date']) ?>
                                 <br>هێشتا هیچ خشتەیەک دروست نەکراوە — دوای پەسەندکردن دروست دەبێت.
+                                <?php $planFit = $installmentManager->suggestTerms((int)$pendingOrRejectedPlan['id']);
+                                if ($planFit && $planFit['settled']): ?>
+                                <br><strong>هەموو پارەی وەسڵەکە دراوە، پێویستی بە قیست نەماوە.</strong>
+                                <?php elseif ($planFit && $planFit['changed']): ?>
+                                <br>دوای ناردنی پلانەکە پارە وەرگیراوە یان داشکاندن کراوە: قەرزی ئێستا <strong><?= number_format($planFit['due']) ?></strong>.
+                                ژمێریار لە کاتی پەسەندکردندا بەم ژمارەیە ڕێکی دەخات.
+                                <?php endif; ?>
                             </span>
                         </div>
                     </div>
@@ -5609,6 +5621,13 @@ body.has-bulk-bar .page-content { padding-bottom: 76px; }
                     </div>
                     <?php endif; ?>
 
+                    <?php if (($installmentSummary['waived_amount'] ?? 0) > 0.009): ?>
+                    <div class="alert alert-info" style="margin-bottom: 16px;">
+                        <i class="fas fa-info-circle"></i>
+                        <strong><?= number_format($installmentSummary['waived_amount']) ?></strong> لەم پلانەدا لابراوە، چونکە داشکاندن کراوە یان نرخی ئیشەکە کەم بووەتەوە. نەخۆش پێویست ناکات بیدات.
+                    </div>
+                    <?php endif; ?>
+
                     <?php if ($installmentSummary['credit_balance'] > 0): ?>
                     <div class="alert alert-success" style="margin-bottom: 16px;">
                         <i class="fas fa-plus-circle"></i>
@@ -5713,6 +5732,11 @@ body.has-bulk-bar .page-content { padding-bottom: 76px; }
                                             'skipped' => ['badge-secondary', 'ڕاپەڕێندراو']
                                         ];
                                         $ist = $iStatuses[$sch['dynamic_status']] ?? ['', $sch['dynamic_status']];
+                                        if ($sch['dynamic_status'] === 'skipped' && $sch['dynamic_waived'] > 0.009) {
+                                            $ist = ['badge-secondary', 'لەسەری نەماوە']; // a discount took it off
+                                        } elseif ($sch['dynamic_status'] === 'partial' && $sch['is_overdue']) {
+                                            $ist = ['badge-red', 'دواکەوتوو (بەشێکی دراوە)'];
+                                        }
                                         ?>
                                         <span class="badge <?= $ist[0] ?>"><?= $ist[1] ?></span>
                                     </td>
@@ -5739,6 +5763,14 @@ body.has-bulk-bar .page-content { padding-bottom: 76px; }
                     <?php endif; ?>
 
                     <!-- Payment History -->
+                    <?php $otherPlanMoney = $installmentCollectedAfterPlan - array_sum(array_map(
+                        fn($p) => empty($p['payment_id']) || $p['payment_status'] === 'approved' ? (float)$p['amount'] : 0, $installmentPayments));
+                    if ($otherPlanMoney > 0.009): ?>
+                    <p style="font-size:12px;color:var(--text-secondary);margin:12px 0 0;">
+                        <i class="fas fa-info-circle"></i>
+                        <?= number_format($otherPlanMoney) ?> بە پارەدانی ئاسایی کەیسەکە هاتووە، نەک لە پەنجەرەی قیستەوە؛ لەسەر یەکەم قیستەکان ژمێردراوە.
+                    </p>
+                    <?php endif; ?>
                     <?php if (!empty($installmentPayments)): ?>
                     <h6 style="margin: 20px 0 8px;"><i class="fas fa-history"></i> مێژووی پارەدانەکان</h6>
                     <div class="table-container">
@@ -8903,14 +8935,14 @@ function openDeleteInvoiceDialog(invoiceId, invoiceNumber) {
                     <select id="installment_selector" onchange="selectInstallment()">
                         <option value="">-- هەڵبژاردنی قیست --</option>
                         <?php
-                        $schedule = $installmentManager->getSchedule($installmentPlan['id']);
-                        foreach ($schedule as $sch):
-                            $schRemaining = $sch['amount'] - $sch['paid_amount'];
-                            if ($schRemaining > 0):
+                        // What is left on each instalment, as the plan's own table says it.
+                        foreach ($installmentManager->getScheduleWithDynamicStatus($installmentPlan['id']) as $sch):
+                            $schRemaining = $sch['dynamic_remaining'];
+                            if ($schRemaining > 0.009):
                         ?>
                         <option value="<?= $sch['id'] ?>"
                                 data-amount="<?= $sch['amount'] ?>"
-                                data-paid="<?= $sch['paid_amount'] ?>"
+                                data-paid="<?= $sch['dynamic_paid'] ?>"
                                 data-remaining="<?= $schRemaining ?>">
                             قیست #<?= $sch['installment_number'] ?> -
                             <?= date('Y-m-d', strtotime($sch['due_date'])) ?> -
@@ -11264,6 +11296,8 @@ function updateCaseTotalsUI(t) {
         const dec = parseInt(el.dataset.decimals || '0', 10);
         el.textContent = new Intl.NumberFormat('en-US', {minimumFractionDigits: dec, maximumFractionDigits: dec}).format(t[k]);
         if (k === 'remaining') el.closest('.ch-stat')?.classList.toggle('is-due', Number(t[k]) > 0.009);
+        const discountStat = k === 'discount_amount' ? el.closest('.ch-stat') : null;
+        if (discountStat) discountStat.style.display = Number(t[k]) > 0.009 ? '' : 'none';
     });
 }
 

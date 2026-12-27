@@ -78,7 +78,7 @@ echo "\xEF\xBB\xBF";
 echo "sep=;\n";
 
 $w = static function (array $row) use ($out) {
-    fputcsv($out, $row, ';');
+    fputcsv($out, $row, ';', '"', '\\');
 };
 
 $w(['کشف حسابی نەخۆش']);

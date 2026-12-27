@@ -21,6 +21,16 @@ class XrayManager {
     }
 
     /**
+     * Which requests are a debt NOW. Not the 'completed' ones: the accountant
+     * agrees to the debt before the picture is taken, the money is owed from
+     * then on, and most requests are never marked completed at all. Only a
+     * cancelled request owes nothing.
+     */
+    public static function debtWhereSql(string $xrAlias = 'xr'): string {
+        return "{$xrAlias}.payment_status IN (" . self::debtStatusSqlList() . ") AND {$xrAlias}.status <> 'cancelled'";
+    }
+
+    /**
      * SQL expression for the REMAINING debt on one xray_requests row.
      * final_amount is frozen at request time — once a request enters the
      * debt channel, a partial collection recorded in patient_xray_debts
@@ -227,12 +237,10 @@ class XrayManager {
             $sql = "SELECT COALESCE(SUM(" . self::remainingAmountSql('xr', 'pxd') . "),0) AS t
                     FROM xray_requests xr
                     " . self::remainingAmountJoinSql('xr', 'pxd') . "
-                    WHERE xr.payment_status IN (" . self::debtStatusSqlList() . ")
-                      AND xr.status != 'cancelled'";
+                    WHERE " . self::debtWhereSql('xr');
         } else {
-            $sql = "SELECT COALESCE(SUM(final_amount),0) AS t FROM xray_requests
-                    WHERE payment_status IN (" . self::debtStatusSqlList() . ")
-                      AND status != 'cancelled'";
+            $sql = "SELECT COALESCE(SUM(xr.final_amount),0) AS t FROM xray_requests xr
+                    WHERE " . self::debtWhereSql('xr');
         }
         return (float)($this->db->fetch($sql)['t'] ?? 0);
     }
@@ -1313,28 +1321,31 @@ class XrayManager {
                     " . self::remainingAmountJoinSql('xr', 'pxd') . "
                     WHERE xr.patient_id = :patient_id
                     AND xr.requested_by = :doctor_id
-                    AND xr.status = 'completed'
-                    AND xr.payment_status IN (" . self::debtStatusSqlList() . ")";
+                    AND " . self::debtWhereSql('xr');
         } else {
-            $sql = "SELECT COALESCE(SUM(final_amount), 0) as total_debt
-                    FROM xray_requests
-                    WHERE patient_id = :patient_id
-                    AND requested_by = :doctor_id
-                    AND status = 'completed'
-                    AND payment_status IN (" . self::debtStatusSqlList() . ")";
+            $sql = "SELECT COALESCE(SUM(xr.final_amount), 0) as total_debt
+                    FROM xray_requests xr
+                    WHERE xr.patient_id = :patient_id
+                    AND xr.requested_by = :doctor_id
+                    AND " . self::debtWhereSql('xr');
         }
         $result = $this->db->fetch($sql, ['patient_id' => $patientId, 'doctor_id' => $doctorId]);
         return floatval($result['total_debt'] ?? 0);
     }
 
+    /** What came in for a patient's X-rays: the paid ones, and the collected part of a debt. */
+    private function xrayPaidSql(): string {
+        $debts = $this->db->tableExists('patient_xray_debts');
+        return "SELECT COALESCE(SUM(CASE WHEN xr.payment_status = 'paid' THEN xr.final_amount
+                    ELSE " . ($debts ? 'GREATEST(0, xr.final_amount - ' . self::remainingAmountSql('xr', 'pxd') . ')' : '0') . " END), 0) as total_paid
+                FROM xray_requests xr " . ($debts ? self::remainingAmountJoinSql('xr', 'pxd') : '') . "
+                WHERE xr.patient_id = :patient_id AND xr.status <> 'cancelled'
+                  AND xr.payment_status IN ('paid'," . self::debtStatusSqlList() . ')';
+    }
+
     /** X-ray payments from this doctor's own requests only. */
     public function getPatientXrayPaidForDoctor($patientId, $doctorId) {
-        $sql = "SELECT COALESCE(SUM(final_amount), 0) as total_paid
-                FROM xray_requests
-                WHERE patient_id = :patient_id
-                AND requested_by = :doctor_id
-                AND status = 'completed'
-                AND payment_status = 'paid'";
+        $sql = $this->xrayPaidSql() . ' AND xr.requested_by = :doctor_id';
         $result = $this->db->fetch($sql, ['patient_id' => $patientId, 'doctor_id' => $doctorId]);
         return floatval($result['total_paid'] ?? 0);
     }
@@ -1349,14 +1360,12 @@ class XrayManager {
                     FROM xray_requests xr
                     " . self::remainingAmountJoinSql('xr', 'pxd') . "
                     WHERE xr.patient_id = :patient_id
-                    AND xr.status = 'completed'
-                    AND xr.payment_status IN (" . self::debtStatusSqlList() . ")";
+                    AND " . self::debtWhereSql('xr');
         } else {
-            $sql = "SELECT COALESCE(SUM(final_amount), 0) as total_debt
-                    FROM xray_requests
-                    WHERE patient_id = :patient_id
-                    AND status = 'completed'
-                    AND payment_status IN (" . self::debtStatusSqlList() . ")";
+            $sql = "SELECT COALESCE(SUM(xr.final_amount), 0) as total_debt
+                    FROM xray_requests xr
+                    WHERE xr.patient_id = :patient_id
+                    AND " . self::debtWhereSql('xr');
         }
         $result = $this->db->fetch($sql, ['patient_id' => $patientId]);
         return floatval($result['total_debt'] ?? 0);
@@ -1366,12 +1375,7 @@ class XrayManager {
      * Get patient's total paid X-rays
      */
     public function getPatientXrayPaid($patientId) {
-        $sql = "SELECT COALESCE(SUM(final_amount), 0) as total_paid
-                FROM xray_requests
-                WHERE patient_id = :patient_id
-                AND status = 'completed'
-                AND payment_status = 'paid'";
-        $result = $this->db->fetch($sql, ['patient_id' => $patientId]);
+        $result = $this->db->fetch($this->xrayPaidSql(), ['patient_id' => $patientId]);
         return floatval($result['total_paid'] ?? 0);
     }
 

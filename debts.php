@@ -12,7 +12,7 @@ require_once __DIR__ . '/classes/Database.php';
 require_once __DIR__ . '/classes/Auth.php';
 require_once __DIR__ . '/classes/Patient.php';
 require_once __DIR__ . '/classes/Installment.php';
-require_once __DIR__ . '/classes/XrayManager.php';
+require_once __DIR__ . '/classes/PatientDebt.php';
 require_once __DIR__ . '/classes/DebtCollection.php';
 
 $db = Database::getInstance();
@@ -27,119 +27,32 @@ $currentUser = $auth->getCurrentUser();
 $isAdmin = $auth->isAdmin();
 $isDoctor = $auth->isDoctor();
 
-// Doctors may use this page, but scoped to THEIR OWN patients only (patients
-// they own a folder for, or whose X-ray debt they requested). Admin/accountant/
-// reception see every patient. $debtorWhere / $debtorParams drive the main query.
-$doctorFilter = ($auth->isRestrictedDoctor()) ? (int)$currentUser['id'] : null;
-if ($doctorFilter) {
-    $debtorWhere = "(EXISTS (SELECT 1 FROM patient_folders pfo WHERE pfo.patient_id = p.id AND pfo.doctor_id = :df)
-                  OR EXISTS (SELECT 1 FROM xray_requests xro WHERE xro.patient_id = p.id AND xro.requested_by = :df2 AND xro.status = 'completed' AND xro.payment_status IN (" . XrayManager::debtStatusSqlList() . ")))";
-    $debtorParams = ['df' => $doctorFilter, 'df2' => $doctorFilter];
-} else {
-    $debtorWhere = "EXISTS (SELECT 1 FROM patient_folders pf WHERE pf.patient_id = p.id)
-                 OR EXISTS (SELECT 1 FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . "))";
-    $debtorParams = [];
-}
+// Doctors may use this page, but only for the debt on their own work.
+$doctorFilter = $auth->isRestrictedDoctor() ? (int)$currentUser['id'] : null;
+// Taking money is the front desk's job (api/debt_payment.php refuses the others).
+$canTakeMoney = $isAdmin || $auth->isAccountant() || $auth->isReceptionist();
 
-// Get overview statistics
 $installment = new Installment();
+$installment->refreshStale(); // older plans are lined up once with what is really owed
+$installmentStats = $installment->getStatistics($doctorFilter);
 
-// $folderDebt/$xrayDebt/$totalDebt are derived below, once, from the
-// (net-of-credit) debtor list itself — see the comment right after that
-// query runs. No separate clinic-wide pre-computation here: it would only
-// be discarded immediately, and a second parallel figure is exactly the
-// kind of drift this task exists to remove.
-
-// Installment statistics
-$installmentStats = $installment->getStatistics();
-
-// Overdue installments.
-// NOTE: named *List because includes/header.php later overwrites
-// $overdueInstallments with the nav-badge COUNT (an int).
+// Named *List because includes/header.php later overwrites $overdueInstallments
+// with the nav badge's count.
 $overdueInstallmentsList = $installment->getOverdue($doctorFilter);
-$overdueInstallmentsList = is_array($overdueInstallmentsList) ? $overdueInstallmentsList : [];
-$overdueAmount = 0;
+$overdueAmount = array_sum(array_column($overdueInstallmentsList, 'due_left'));
+$overduePatients = [];
 foreach ($overdueInstallmentsList as $overdue) {
-    $overdueAmount += $overdue['amount'] - $overdue['paid_amount'];
+    $pid = (int)$overdue['patient_id'];
+    $overduePatients[$pid] = $overduePatients[$pid] ?? ['id' => $pid, 'name' => $overdue['patient_name'], 'amount' => 0, 'since' => $overdue['due_date'], 'count' => 0];
+    $overduePatients[$pid]['amount'] += (float)$overdue['due_left'];
+    $overduePatients[$pid]['count']++;
 }
 
-// Expected revenue this month
-$expectedRevenue = $installmentStats['due_this_month'] ?? 0;
-
-// Get all debtors (patients with debt)
-// Fixed: Removed LEFT JOIN on payments to avoid cartesian product causing incorrect SUM values
-// Last payment date comes from DebtCollection::lastPayments(), as on the call list
-// Added: X-ray debt is now included in total debt calculation
-// Task 15: folder_debt/total_debt (the money-critical "how much do they owe"
-// figures) are repointed to v_patient_financial_summary.case_balance (the
-// derived accounting ledger, never the stale patient_folders mirror). The
-// view is joined once and reused — the big list must stay a single query.
-// folder_total/folder_paid/folder_discount stay informational display totals.
-// Review fix (Task 15 follow-up): total_debt now nets against patient_credits
-// (one row per patient, UNIQUE patient_id — a 1:1 join, safe) exactly like
-// PatientFinance::summary()'s net_debt = max(0, case_balance + xray - credit),
-// so this list's total agrees with api/patient-debt.php for the same
-// patient. folder_debt/xray_debt breakdown columns stay gross (unchanged) —
-// only the combined total_debt (and therefore the debtor-list HAVING filter
-// and the quick-payment modal's prefilled amount) is net of credit.
-// Review fix (Finding 1): xray_debt and total_debt's xray component now use
-// XrayManager::remainingAmountSql()/remainingAmountJoinSql() instead of a
-// bare SUM(xr.final_amount) — final_amount is frozen once a request enters
-// the debt channel, so a bare sum overstates debt after any partial
-// collection recorded in patient_xray_debts. xray_total/xray_paid stay a
-// bare final_amount sum on purpose: xray_total is historical (never shrinks),
-// and xray_paid only ever includes payment_status='paid' rows, which by
-// definition means the full final_amount was actually collected (cash or a
-// debt fully paid off) — neither is affected by a partial collection.
-$sql = "SELECT p.id, p.patient_code, p.full_name, p.phone, p.phone2,
-        COALESCE(vfs.case_balance, 0) as folder_debt,
-        COALESCE((SELECT SUM(pf.total_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as folder_total,
-        COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as folder_paid,
-        COALESCE((SELECT SUM(pf.discount_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as folder_discount,
-        COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0) as xray_debt,
-        COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed'), 0) as xray_total,
-        COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status = 'paid'), 0) as xray_paid,
-        COALESCE(pc.balance, 0) as credit_balance,
-        GREATEST(0, COALESCE(vfs.case_balance, 0) +
-         COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-         - COALESCE(pc.balance, 0)) as total_debt,
-        (COALESCE((SELECT SUM(pf.total_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) +
-         COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed'), 0)) as total_amount,
-        (COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) +
-         COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status = 'paid'), 0)) as total_paid,
-        COALESCE((SELECT SUM(pf.discount_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_discount,
-        (SELECT COUNT(*) FROM installment_plans ip
-         INNER JOIN cases c ON ip.case_id = c.id
-         INNER JOIN patient_folders pf2 ON c.folder_id = pf2.id
-         WHERE pf2.patient_id = p.id AND ip.status = 'active') as has_installment_plan,
-        (SELECT COUNT(*) FROM installment_schedule isch
-         INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-         INNER JOIN cases c2 ON ip2.case_id = c2.id
-         INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-         WHERE pf3.patient_id = p.id
-         AND isch.status IN ('pending', 'partial')
-         AND isch.due_date < CURDATE()) as overdue_count
-        FROM patients p
-        LEFT JOIN v_patient_financial_summary vfs ON vfs.patient_id = p.id
-        LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-        WHERE {$debtorWhere}
-        HAVING total_debt > 0
-        ORDER BY total_debt DESC";
-
-$debtors = $db->fetchAll($sql, $debtorParams);
-$debtors = is_array($debtors) ? $debtors : [];
+// Every figure below comes from PatientDebt, so this list, the patient's page,
+// the call list, the pay window and the exports all say the same debt.
+$debtors = PatientDebt::debtorList($doctorFilter);
 $lastPayments = (new DebtCollection())->lastPayments(array_column($debtors, 'id'));
-
-// Headline totals are always derived from the already-fetched (and, for a
-// doctor, already-scoped) debtor list — not a separate clinic-wide query —
-// so the footer "کۆی گشتی قەرزەکان" total can never disagree with the sum of
-// what the table actually shows. $folderDebt/$xrayDebt stay gross breakdown
-// sums; $totalDebt is the sum of each row's already-net (credit-deducted)
-// total_debt, matching api/patient-debt.php for the same patients (review
-// fix: this list previously stayed gross while the API netted credit).
-$folderDebt = array_sum(array_map(static fn($d) => (float)($d['folder_debt'] ?? 0), $debtors));
-$xrayDebt   = array_sum(array_map(static fn($d) => (float)($d['xray_debt'] ?? 0), $debtors));
-$totalDebt  = array_sum(array_map(static fn($d) => (float)($d['total_debt'] ?? 0), $debtors));
+$totalDebt = array_sum(array_column($debtors, 'total_debt'));
 
 require_once __DIR__ . '/includes/header.php';
 ?>
@@ -902,30 +815,25 @@ require_once __DIR__ . '/includes/header.php';
             <div>
                 <div style="font-size: 16px; font-weight: 700; color: #c62828;">ئاگاداری! قیستی دواکەوتوو هەیە</div>
                 <div style="font-size: 13px; color: #d32f2f;">
-                    <?= count($overdueInstallmentsList) ?> نەخۆش قیستی دواکەوتوویان هەیە بە کۆی <?= number_format($overdueAmount) ?> دینار
+                    <?= count($overduePatients) ?> نەخۆش <?= number_format(count($overdueInstallmentsList)) ?> قیستی دواکەوتوویان هەیە، بە کۆی <?= number_format($overdueAmount) ?> دینار
                 </div>
             </div>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <?php
-            $displayLimit = 5;
-            $overdueCount = 0;
-            foreach ($overdueInstallmentsList as $overdue):
-                if ($overdueCount >= $displayLimit) break;
-                $overdueCount++;
-                $daysLate = (time() - strtotime($overdue['due_date'])) / (60 * 60 * 24);
+            <?php foreach (array_slice($overduePatients, 0, 5) as $overdue):
+                $daysLate = (int)round((strtotime(date('Y-m-d')) - strtotime($overdue['since'])) / 86400);
             ?>
-            <div style="background: white; padding: 8px 12px; border-radius: 8px; font-size: 12px; border: 1px solid #ef5350;">
-                <strong><?= htmlspecialchars($overdue['patient_name']) ?></strong>
+            <a href="<?= APP_URL ?>/patients/view.php?id=<?= $overdue['id'] ?>" style="background: white; padding: 8px 12px; border-radius: 8px; font-size: 12px; border: 1px solid #ef5350; text-decoration: none; color: inherit;">
+                <strong><?= htmlspecialchars($overdue['name']) ?></strong>
                 <span style="color: #666;"> - </span>
-                <span style="color: #f44336; font-weight: 600;"><?= number_format($overdue['amount'] - $overdue['paid_amount']) ?> د</span>
-                <span style="color: #999;"> (<?= floor($daysLate) ?> ڕۆژ دواکەوتوو)</span>
-            </div>
+                <span style="color: #f44336; font-weight: 600;"><?= number_format($overdue['amount']) ?> د</span>
+                <span style="color: #757575;"> (<?= $daysLate ?> ڕۆژ دواکەوتوو<?= $overdue['count'] > 1 ? '، ' . $overdue['count'] . ' قیست' : '' ?>)</span>
+            </a>
             <?php endforeach; ?>
-            <?php if (count($overdueInstallmentsList) > $displayLimit): ?>
-            <div style="background: #f44336; color: white; padding: 8px 12px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;" onclick="document.getElementById('statusFilter').value='overdue'; applyFilters();">
-                +<?= count($overdueInstallmentsList) - $displayLimit ?> زیاتر - کلیک بکە بۆ بینین
-            </div>
+            <?php if (count($overduePatients) > 5): ?>
+            <button type="button" style="background: #f44336; color: white; padding: 8px 12px; border: 0; border-radius: 8px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;" onclick="document.getElementById('statusFilter').value='overdue'; applyFilters();">
+                +<?= count($overduePatients) - 5 ?> زیاتر - کلیک بکە بۆ بینین
+            </button>
             <?php endif; ?>
         </div>
     </div>
@@ -944,6 +852,8 @@ require_once __DIR__ . '/includes/header.php';
                     <option value="">هەموو</option>
                     <option value="installment">قیستی مانگانە</option>
                     <option value="regular">قەرزی ئاسایی</option>
+                    <option value="xray">قەرزی ئێکسڕەی</option>
+                    <option value="opening">قەرزی کۆن</option>
                 </select>
             </div>
             <div class="filter-group">
@@ -952,6 +862,14 @@ require_once __DIR__ . '/includes/header.php';
                     <option value="">هەموو</option>
                     <option value="active">چالاک</option>
                     <option value="overdue">دواکەوتوو</option>
+                </select>
+            </div>
+            <div class="filter-group">
+                <label title="تەنها بۆ بینین و جیاکردنەوەیە، ژمارەی قەرز ناگۆڕێت">ئیشەکانی:</label>
+                <select id="workFilter" title="تەنها بۆ بینین و جیاکردنەوەیە، ژمارەی قەرز ناگۆڕێت">
+                    <option value="">هەموو</option>
+                    <option value="done">هەمووی تەواوبووە ✓</option>
+                    <option value="open">ئیشی ماوە یان ✓ نەکراوە</option>
                 </select>
             </div>
             <button class="btn-filter" onclick="applyFilters()">
@@ -963,6 +881,10 @@ require_once __DIR__ . '/includes/header.php';
                 ڕێکخستنەوە
             </button>
         </div>
+        <p id="workFilterNote" style="display:none;margin:10px 0 0;font-size:12px;color:#616161;line-height:1.8;">
+            ئەم فلتەرە سەیری نیشانەی «ئیشی تەواوبوو» دەکات کە لەسەر ئیشەکانی کەیس دادەنرێت. ئیشێک کە نیشانەی نەبێت لەوانەیە تەواو بووبێت و تەنها نیشانەی بۆ دانەنرابێت.
+            ژمارەی قەرزەکە بەم فلتەرە ناگۆڕێت.
+        </p>
     </div>
 
     <!-- Debtors Table -->
@@ -991,7 +913,6 @@ require_once __DIR__ . '/includes/header.php';
                     <tr>
                         <th>#</th>
                         <th>نەخۆش</th>
-                        <th>پەیوەندی</th>
                         <th>کۆی گشتی</th>
                         <th>بڕی دراو</th>
                         <th>بڕی ماوە</th>
@@ -1004,7 +925,7 @@ require_once __DIR__ . '/includes/header.php';
                 <tbody>
                     <?php if (empty($debtors)): ?>
                     <tr>
-                        <td colspan="10">
+                        <td colspan="9">
                             <div class="empty-state">
                                 <i class="fas fa-smile"></i>
                                 <h3>هیچ قەرزێک نییە!</h3>
@@ -1015,11 +936,19 @@ require_once __DIR__ . '/includes/header.php';
                     <?php else: ?>
                     <?php $index = 1; foreach ($debtors as $debtor):
                         $hasOverdue = $debtor['overdue_count'] > 0;
-                        $hasInstallment = $debtor['has_installment_plan'] > 0;
+                        $hasInstallment = $debtor['plans'] > 0;
                         $status = $hasOverdue ? 'overdue' : 'active';
+                        $partsText = PatientDebt::partsText($debtor);
+                        $kinds = trim(($hasInstallment ? 'installment' : 'regular') . ($debtor['xray_debt'] > 0 ? ' xray' : '') . ($debtor['opening_debt'] > 0 ? ' opening' : ''));
+                        $searchText = implode(' ', [$debtor['full_name'], $debtor['patient_code'], $debtor['phone'], $debtor['phone2']]);
                     ?>
                     <tr data-patient-id="<?= $debtor['id'] ?>"
-                        data-debt-type="<?= $hasInstallment ? 'installment' : 'regular' ?>"
+                        data-search="<?= htmlspecialchars(mb_strtolower($searchText)) ?>"
+                        data-debt="<?= (float)$debtor['total_debt'] ?>"
+                        data-billed="<?= (float)$debtor['billed_total'] ?>"
+                        data-paid="<?= (float)$debtor['billed_paid'] ?>"
+                        data-work="<?= $debtor['works'] > 0 ? ($debtor['works_done'] >= $debtor['works'] ? 'done' : 'open') : '' ?>"
+                        data-debt-type="<?= $kinds ?>"
                         data-status="<?= $status ?>">
                         <td><?= $index++ ?></td>
                         <td>
@@ -1030,28 +959,37 @@ require_once __DIR__ . '/includes/header.php';
                                 <div class="patient-details">
                                     <div class="patient-name"><?= htmlspecialchars($debtor['full_name']) ?></div>
                                     <div class="patient-code"><?= htmlspecialchars($debtor['patient_code']) ?></div>
+                                    <?php if ((string)$debtor['phone'] !== ''): ?>
+                                    <div class="patient-phone">
+                                        <i class="fas fa-phone"></i>
+                                        <a href="tel:<?= htmlspecialchars((string)$debtor['phone']) ?>" style="color:inherit;text-decoration:none;direction:ltr;unicode-bidi:embed;"><?= htmlspecialchars((string)$debtor['phone']) ?></a>
+                                    </div>
+                                    <?php endif; ?>
                                 </div>
                             </div>
                         </td>
                         <td>
-                            <div class="patient-phone">
-                                <i class="fas fa-phone"></i>
-                                <?= htmlspecialchars($debtor['phone']) ?>
-                            </div>
+                            <span class="amount total"><?= number_format($debtor['billed_total']) ?></span>
                         </td>
                         <td>
-                            <span class="amount total"><?= number_format($debtor['total_amount']) ?></span>
-                        </td>
-                        <td>
-                            <span class="amount paid"><?= number_format($debtor['total_paid']) ?></span>
+                            <span class="amount paid"><?= number_format($debtor['billed_paid']) ?></span>
                         </td>
                         <td>
                             <span class="amount debt"><?= number_format($debtor['total_debt']) ?> د</span>
+                            <?php if ($partsText !== ''): ?>
+                            <div style="font-size:11px;color:#757575;margin-top:3px;"><?= $partsText ?></div>
+                            <?php endif; ?>
                         </td>
                         <td>
                             <span class="debt-type-badge <?= $hasInstallment ? 'installment' : 'regular' ?>">
                                 <?= $hasInstallment ? 'قیستی مانگانە' : 'قەرزی ئاسایی' ?>
                             </span>
+                            <?php if ($hasInstallment): ?>
+                            <div style="font-size:11px;color:#757575;margin-top:3px;">لە قیستدا ماوە: <?= number_format($debtor['plan_left']) ?></div>
+                            <?php endif; ?>
+                            <?php if ($debtor['works_done'] > 0): ?>
+                            <div style="font-size:11px;color:#107c10;margin-top:3px;">✓ <?= $debtor['works_done'] ?> لە <?= $debtor['works'] ?> ئیش تەواوبووە</div>
+                            <?php endif; ?>
                         </td>
                         <td>
                             <div class="last-payment">
@@ -1069,6 +1007,7 @@ require_once __DIR__ . '/includes/header.php';
                                 <?php if ($hasOverdue): ?>
                                     <i class="fas fa-exclamation-circle"></i>
                                     دواکەوتوو (<?= $debtor['overdue_count'] ?>)
+                                    <b><?= number_format($debtor['overdue_amount']) ?></b>
                                 <?php else: ?>
                                     <i class="fas fa-check-circle"></i>
                                     چالاک
@@ -1082,11 +1021,15 @@ require_once __DIR__ . '/includes/header.php';
                                     <i class="fas fa-eye"></i>
                                     بینین
                                 </button>
+                                <?php if ($canTakeMoney): ?>
                                 <button class="btn-action btn-pay"
-                                        onclick="openPaymentModal(<?= $debtor['id'] ?>, '<?= htmlspecialchars($debtor['full_name']) ?>', <?= $debtor['total_debt'] ?>, '<?= htmlspecialchars($debtor['patient_code']) ?>')">
+                                        data-id="<?= (int)$debtor['id'] ?>" data-name="<?= htmlspecialchars($debtor['full_name']) ?>"
+                                        data-debt="<?= (float)$debtor['total_debt'] ?>" data-code="<?= htmlspecialchars((string)$debtor['patient_code']) ?>"
+                                        onclick="openPaymentModal(+this.dataset.id, this.dataset.name, +this.dataset.debt, this.dataset.code)">
                                     <i class="fas fa-dollar-sign"></i>
                                     پارەدان
                                 </button>
+                                <?php endif; ?>
                             </div>
                         </td>
                     </tr>
@@ -1095,19 +1038,23 @@ require_once __DIR__ . '/includes/header.php';
                 </tbody>
                 <?php if (!empty($debtors)): ?>
                 <?php
-                    $sumTotal = array_sum(array_column($debtors, 'total_amount'));
-                    $sumPaid = array_sum(array_column($debtors, 'total_paid'));
+                    $sumTotal = array_sum(array_column($debtors, 'billed_total'));
+                    $sumPaid = array_sum(array_column($debtors, 'billed_paid'));
                 ?>
                 <tfoot>
                     <tr style="background:#1a1a2e;font-weight:800;">
-                        <td colspan="3" style="padding:12px 14px;color:#fff;">
+                        <td colspan="2" style="padding:12px 14px;color:#fff;">
                             <i class="fas fa-coins"></i>
-                            کۆی گشتی قەرزەکان — <?= count($debtors) ?> نەخۆش
+                            کۆی گشتی قەرزەکان — <span id="footCount"><?= number_format(count($debtors)) ?></span> نەخۆش
                         </td>
-                        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#fff;"><?= number_format($sumTotal) ?></td>
-                        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#2ecc71;"><?= number_format($sumPaid) ?></td>
-                        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#ff6b6b;font-size:15px;"><?= number_format($totalDebt) ?></td>
-                        <td colspan="4"></td>
+                        <td id="footBilled" style="padding:12px 14px;direction:ltr;text-align:right;color:#fff;"><?= number_format($sumTotal) ?></td>
+                        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#2ecc71;" id="footPaid"><?= number_format($sumPaid) ?></td>
+                        <td style="padding:12px 14px;direction:ltr;text-align:right;color:#ff6b6b;font-size:15px;" id="footDebt"><?= number_format($totalDebt) ?></td>
+                        <td colspan="4" style="padding:12px 14px;color:#fff;font-size:12px;font-weight:600;">
+                            قیستی ئەم مانگە: <?= number_format($installmentStats['due_this_month']) ?>
+                            <span style="margin:0 6px;color:#8a8fa3;">|</span>
+                            دواکەوتوو: <?= number_format($overdueAmount) ?>
+                        </td>
                     </tr>
                 </tfoot>
                 <?php endif; ?>
@@ -1556,7 +1503,7 @@ require_once __DIR__ . '/includes/header.php';
     <div class="pay-dialog">
         <div class="pay-header">
             <h4><i class="fas fa-money-bill-wave"></i> وەرگرتنی پارە</h4>
-            <button type="button" class="pay-close" onclick="closePaymentModal()"><i class="fas fa-times"></i></button>
+            <button type="button" class="pay-close" onclick="window.closePaymentModal()"><i class="fas fa-times"></i></button>
         </div>
         <form id="paymentForm" onsubmit="submitPayment(event)">
             <input type="hidden" id="modalPatientId" name="patient_id">
@@ -1578,6 +1525,8 @@ require_once __DIR__ . '/includes/header.php';
                         </div>
                     </div>
                 </div>
+
+                <div id="payableNote" style="display:none;background:#fff8e1;border-radius:8px;padding:8px 12px;margin-bottom:10px;font-size:12px;line-height:1.8;color:#7a4b00;"></div>
 
                 <!-- Credit Balance (if exists) -->
                 <div class="pay-credit-row" id="creditRow" style="display: none;">
@@ -1630,7 +1579,7 @@ require_once __DIR__ . '/includes/header.php';
                 <button type="submit" class="pay-btn pay-btn-primary" id="submitPaymentBtn">
                     <i class="fas fa-check-circle"></i> وەرگرتن
                 </button>
-                <button type="button" class="pay-btn pay-btn-secondary" onclick="closePaymentModal()">
+                <button type="button" class="pay-btn pay-btn-secondary" onclick="window.closePaymentModal()">
                     <i class="fas fa-times"></i> داخستن
                 </button>
             </div>
@@ -1639,51 +1588,56 @@ require_once __DIR__ . '/includes/header.php';
 </div>
 
 <script>
-// Filter and Search Functions
+// Filter and Search Functions. The totals under the table follow what is shown.
 function applyFilters() {
-    const searchTerm = document.getElementById('searchInput').value.toLowerCase();
+    const words = kurdishDigitsToLatin(document.getElementById('searchInput').value).toLowerCase().split(/\s+/).filter(Boolean);
     const debtType = document.getElementById('debtTypeFilter').value;
     const status = document.getElementById('statusFilter').value;
+    const work = document.getElementById('workFilter').value;
+    document.getElementById('workFilterNote').style.display = work ? 'block' : 'none';
 
-    const rows = document.querySelectorAll('#debtorsTable tbody tr');
-    let visibleCount = 0;
-
-    rows.forEach(row => {
-        const patientInfo = row.querySelector('.patient-name, .patient-code, .patient-phone');
-        const rowDebtType = row.dataset.debtType;
-        const rowStatus = row.dataset.status;
-
-        let showRow = true;
-
-        // Search filter
-        if (searchTerm && patientInfo) {
-            const text = patientInfo.textContent.toLowerCase();
-            showRow = text.includes(searchTerm);
+    const sums = { count: 0, billed: 0, paid: 0, debt: 0 };
+    document.querySelectorAll('#debtorsTable tbody tr[data-patient-id]').forEach(row => {
+        const data = row.dataset;
+        const show = words.every(word => data.search.includes(word))
+            && (!debtType || data.debtType.split(' ').includes(debtType))
+            && (!status || data.status === status)
+            && (!work || data.work === work);
+        row.style.display = show ? '' : 'none';
+        if (show) {
+            sums.count++;
+            sums.billed += Number(data.billed);
+            sums.paid += Number(data.paid);
+            sums.debt += Number(data.debt);
         }
-
-        // Debt type filter
-        if (debtType && rowDebtType !== debtType) {
-            showRow = false;
-        }
-
-        // Status filter
-        if (status && rowStatus !== status) {
-            showRow = false;
-        }
-
-        row.style.display = showRow ? '' : 'none';
-        if (showRow) visibleCount++;
     });
 
-    document.getElementById('debtorCount').textContent = visibleCount;
+    document.getElementById('debtorCount').textContent = sums.count;
+    if (document.getElementById('footDebt')) {
+        document.getElementById('footCount').textContent = formatNumber(sums.count);
+        document.getElementById('footBilled').textContent = formatNumber(Math.round(sums.billed));
+        document.getElementById('footPaid').textContent = formatNumber(Math.round(sums.paid));
+        document.getElementById('footDebt').textContent = formatNumber(Math.round(sums.debt));
+    }
+}
+
+function kurdishDigitsToLatin(text) {
+    return String(text)
+        .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+        .replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+}
+
+function escapeText(text) {
+    const box = document.createElement('div');
+    box.textContent = text ?? '';
+    return box.innerHTML;
 }
 
 function resetFilters() {
-    document.getElementById('searchInput').value = '';
-    document.getElementById('debtTypeFilter').value = '';
-    document.getElementById('statusFilter').value = '';
+    ['searchInput', 'debtTypeFilter', 'statusFilter', 'workFilter'].forEach(id => { document.getElementById(id).value = ''; });
     applyFilters();
 }
+['debtTypeFilter', 'statusFilter', 'workFilter'].forEach(id => document.getElementById(id).addEventListener('change', applyFilters));
 
 // Payment Modal Functions - Flexible Distribution System
 let currentPatientData = {};
@@ -1695,6 +1649,7 @@ function openPaymentModal(patientId, patientName, debtAmount, patientCode = '') 
         id: patientId,
         name: patientName,
         debt: debtAmount,
+        payable: debtAmount, // what can be taken here; loadDebtItems() puts the exact figure
         code: patientCode
     };
 
@@ -1703,6 +1658,8 @@ function openPaymentModal(patientId, patientName, debtAmount, patientCode = '') 
     document.getElementById('modalPatientInitial').textContent = patientName.charAt(0);
     document.getElementById('modalPatientCode').textContent = patientCode || 'P-' + patientId;
     document.getElementById('modalDebtAmount').innerHTML = formatNumber(debtAmount) + ' <small>د</small>';
+    document.getElementById('payableNote').style.display = 'none';
+    document.getElementById('submitPaymentBtn').disabled = false;
 
     // Reset form
     document.getElementById('paymentForm').reset();
@@ -1721,9 +1678,24 @@ function loadDebtItems(patientId) {
     fetch(`<?= APP_URL ?>/api/debt_payment.php?action=get_debt_items&patient_id=${patientId}`)
         .then(response => response.json())
         .then(data => {
-            if (data.success) {
+            if (data.success && currentPatientData.id === patientId) {
                 debtItems = data.data.items || [];
                 currentPatientData.credit = data.data.credit_balance || 0;
+                currentPatientData.debt = Number(data.data.total_debt);
+                currentPatientData.payable = Number(data.data.payable);
+                document.getElementById('modalDebtAmount').innerHTML = formatNumber(currentPatientData.debt) + ' <small>د</small>';
+
+                // Say it when a part of the debt cannot be taken in this window
+                const opening = Number(data.data.opening_debt || 0);
+                const waiting = debtItems.reduce((sum, item) => sum + Number(item.remaining) - Number(item.payable), 0);
+                const notes = [];
+                if (opening > 0) notes.push(`${formatNumber(opening)} قەرزی کۆنە (پێش سیستەم) و وەسڵی نییە، لە کەشفی حیسابی نەخۆش ڕاست دەکرێتەوە`);
+                if (waiting > 0) notes.push(`${formatNumber(waiting)} چاوەڕوانی بڕیاری داشکاندنە`);
+                const note = document.getElementById('payableNote');
+                note.style.display = notes.length ? 'block' : 'none';
+                note.textContent = !notes.length ? ''
+                    : (currentPatientData.payable > 0.009 ? `لێرە تا ${formatNumber(currentPatientData.payable)} وەردەگیرێت: ` : 'لێرە پارەی بۆ وەرناگیرێت: ') + notes.join('، ') + '.';
+                document.getElementById('submitPaymentBtn').disabled = currentPatientData.payable <= 0.009;
 
                 // Show credit if exists
                 const creditRow = document.getElementById('creditRow');
@@ -1753,7 +1725,7 @@ function setQuickAmount(amount) {
 }
 
 function setFullAmount() {
-    document.getElementById('paymentAmount').value = currentPatientData.debt;
+    document.getElementById('paymentAmount').value = currentPatientData.payable;
     previewPaymentDistribution();
 }
 
@@ -1820,7 +1792,7 @@ function renderDistributionPreview(preview, itemsDiv, summaryDiv) {
                 <i class="fas fa-${statusIcon}" style="color: ${statusColor}; font-size: 14px;"></i>
                 <div style="flex: 1; min-width: 0;">
                     <div style="font-weight: 600; color: #2c3e50; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                        ${index + 1}. ${item.item_name}
+                        ${index + 1}. ${escapeText(item.item_name)}
                     </div>
                     <div style="color: #757575; font-size: 11px;">
                         ${item.item_type === 'case' ? 'کەیس' : 'ئێکسڕەی'} • قەرز: ${formatNumber(item.remaining)} د
@@ -1852,14 +1824,14 @@ function renderDistributionPreview(preview, itemsDiv, summaryDiv) {
 
     if (preview.credit > 0) {
         summaryHtml += `
-            <div style="display: flex; justify-content: space-between; background: #e3f2fd; padding: 6px 8px; border-radius: 4px; margin-top: 6px;">
-                <span><i class="fas fa-plus-circle" style="color: #2196f3;"></i> زیادە بۆ باڵانس:</span>
-                <span style="font-weight: 700; color: #2196f3;">${formatNumber(preview.credit)} د</span>
+            <div style="background: #ffebee; color: #c62828; padding: 6px 8px; border-radius: 4px; margin-top: 6px; line-height: 1.8;">
+                <i class="fas fa-exclamation-triangle"></i>
+                ${formatNumber(preview.credit)} لە قەرزەکە زیاترە. لێرە تەنها تا ${formatNumber(preview.payable)} وەردەگیرێت؛ زیادەکە بە «ئامانەت» وەربگرە.
             </div>
         `;
     }
 
-    const remaining = preview.total_debt - preview.total_allocated;
+    const remaining = preview.debt_after;
     if (remaining > 0) {
         summaryHtml += `
             <div style="display: flex; justify-content: space-between; background: #fff3e0; padding: 6px 8px; border-radius: 4px; margin-top: 6px;">
@@ -1888,11 +1860,11 @@ function submitPayment(event) {
         return;
     }
 
-    if (amount > currentPatientData.debt) {
-        const extra = amount - currentPatientData.debt;
-        if (!confirm(`بڕەکە ${formatNumber(extra)} زیاترە لە قەرزەکە.\nزیادەکە دەخرێتە باڵانسی نەخۆش.\n\nدەتەوێت بەردەوام بیت؟`)) {
-            return;
-        }
+    if (amount > currentPatientData.payable) {
+        showToast('error', currentPatientData.payable > 0
+            ? `لێرە تەنها تا ${formatNumber(currentPatientData.payable)} وەردەگیرێت. ئەگەر زیاتری دا، زیادەکە بە «ئامانەت» وەربگرە`
+            : 'ئەم نەخۆشە هیچ قەرزێکی نییە کە لێرە وەربگیرێت');
+        return;
     }
 
     // Disable submit button
@@ -1909,32 +1881,9 @@ function submitPayment(event) {
     .then(response => response.json())
     .then(data => {
         if (data.success) {
-            // Show success message with allocation details
-            let message = 'پارەکە بە سەرکەوتوویی وەرگیرا!\n\n';
-            message += `کۆی پارە: ${formatNumber(data.total_paid)} د\n`;
-
-            if (data.credit > 0) {
-                message += `زیادکرا بە باڵانس: ${formatNumber(data.credit)} د\n`;
-            }
-
-            if (data.allocations && data.allocations.length > 0) {
-                message += '\nدابەشکردن:\n';
-                data.allocations.forEach(alloc => {
-                    message += `• ${alloc.item_name}: ${formatNumber(alloc.amount)} د\n`;
-                });
-            }
-
-            alert(message);
-
-            // Open receipt if available
-            if (data.receipt_url) {
-                window.open(data.receipt_url, '_blank');
-            }
-
-            // Reload page to update data
-            location.reload();
+            showPaymentDone(data);
         } else {
-            showToast('error', 'هەڵە: ' + (data.message || 'Unknown error'));
+            showToast('error', data.message || 'پارەکە تۆمار نەکرا، تکایە دووبارە هەوڵ بدە');
             submitBtn.disabled = false;
             submitBtn.innerHTML = originalText;
         }
@@ -1945,6 +1894,28 @@ function submitPayment(event) {
         submitBtn.disabled = false;
         submitBtn.innerHTML = originalText;
     });
+}
+
+// After the money is taken: what it was written on, and the receipt of each case.
+function showPaymentDone(data) {
+    const rows = (data.allocations || []).map(alloc => `
+        <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;margin-bottom:6px;background:#e8f5e9;border-radius:6px;font-size:13px;">
+            <div style="flex:1;min-width:0;">
+                <b>${escapeText(alloc.item_name)}</b>
+                ${alloc.remaining_after > 0.009 ? `<div style="font-size:11px;color:#c62828;">ماوە: ${formatNumber(alloc.remaining_after)}</div>` : '<div style="font-size:11px;color:#2e7d32;">هەمووی درا</div>'}
+            </div>
+            <b style="color:#2e7d32;">${formatNumber(alloc.amount)}</b>
+            ${alloc.payment_id ? `<a href="<?= APP_URL ?>/cases/voucher.php?payment=${Number(alloc.payment_id)}" target="_blank" class="pay-quick-btn" style="text-decoration:none;"><i class="fas fa-print"></i> قەبز</a>` : ''}
+        </div>`).join('');
+    document.querySelector('#paymentModal .pay-body').innerHTML = `
+        <div style="text-align:center;margin-bottom:12px;">
+            <i class="fas fa-check-circle" style="font-size:40px;color:#4caf50;"></i>
+            <div style="font-size:16px;font-weight:700;margin-top:8px;">${formatNumber(data.total_paid)} دینار لە ${escapeText(currentPatientData.name)} وەرگیرا</div>
+        </div>${rows}`;
+    document.querySelector('#paymentModal .pay-footer').innerHTML =
+        '<button type="button" class="pay-btn pay-btn-primary" onclick="location.reload()"><i class="fas fa-check"></i> تەواو</button>';
+    // The numbers behind the window are old now: closing it opens them again.
+    window.closePaymentModal = () => location.reload();
 }
 
 // Export Functions
@@ -1959,7 +1930,7 @@ function exportToPDF() {
 // Close modal on outside click
 document.getElementById('paymentModal').addEventListener('click', function(e) {
     if (e.target === this) {
-        closePaymentModal();
+        window.closePaymentModal();
     }
 });
 

@@ -464,7 +464,7 @@ if ($doctorFilter && $hasFullAccess) $carry['doctor_id'] = $doctorFilter;
             کۆی: <span class="amt"><?= number_format($sumFolders['total']) ?></span> ·
             وەرگیراو: <span class="amt"><?= number_format($sumFolders['paid']) ?></span> ·
             داشکاندن: <span class="disc"><?= number_format($sumFolders['disc']) ?></span> ·
-            ماوە: <span class="rem"><?= number_format($sumFolders['total'] - $sumFolders['paid'] - $sumFolders['disc']) ?></span>
+            ماوە: <span class="rem"><?= number_format($sumFolders['rem']) ?></span>
         </span>
         <?php endif; ?>
     </div>

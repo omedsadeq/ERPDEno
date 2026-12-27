@@ -722,7 +722,7 @@
      *  open so the accountant can fix and retry. */
     function handleActionResult(res, keepOpen) {
         if (res && res.ok) {
-            toast('success', 'سەرکەوتوو بوو');
+            toast('success', res.message || 'سەرکەوتوو بوو');
             if (AC.currentDrawer && AC.currentDrawer.kind === 'xray') {
                 xrayDetailCache.delete(String(AC.currentDrawer.id));
             }
@@ -2309,10 +2309,19 @@
         }
 
         const canAct = plan.status === 'pending';
+        // What the plan should say today: money may have come in, or a discount
+        // been given, after the doctor sent it (Installment::suggestTerms).
+        const fit = data.suggested_terms || { total_amount: plan.total_amount, down_payment: proposedDown };
         if (canAct) {
             html += '<div class="ac-form"><div class="ac-form-title"><i class="fas fa-edit"></i> ڕێکخستنی مەرجەکان (دەتوانرێت بگۆڕدرێت)</div>'
-                + '<div class="ac-fld"><label>کۆی گشتی</label><input type="number" id="acPlanTotal" min="0" step="0.01" value="' + Number(plan.total_amount) + '"></div>'
-                + '<div class="ac-fld"><label>پێشەکی</label><input type="number" id="acPlanDown" min="0" step="0.01" value="' + Number(proposedDown) + '"></div>'
+                + (fit.settled
+                    ? '<div class="ac-fld-hint" style="color:#107c10;"><b>هەموو پارەی ئەم وەسڵە دراوە.</b> پێویستی بە قیست نەماوە؛ دەتوانیت پلانەکە ڕەت بکەیتەوە.</div>'
+                    : fit.changed
+                        ? '<div class="ac-fld-hint" style="background:#fff4e5;border-radius:6px;padding:8px 10px;line-height:1.8;">دکتۆر نووسیبووی: کۆ <b>' + nf(plan.total_amount) + '</b>، پێشەکی <b>' + nf(proposedDown)
+                            + '</b>. لەگەڵ قەرزی ئێستا یەک ناگرێتەوە (ماوە: <b>' + nf(fit.due) + '</b>)، بۆیە خانەکانی خوارەوە بە ژمارەی دروست پڕکراونەتەوە.</div>'
+                        : '')
+                + '<div class="ac-fld"><label>کۆی گشتی</label><input type="number" id="acPlanTotal" min="0" step="0.01" value="' + Number(fit.total_amount) + '"></div>'
+                + '<div class="ac-fld"><label>پێشەکی</label><input type="number" id="acPlanDown" min="0" step="0.01" value="' + Number(fit.down_payment) + '"></div>'
                 + '<div class="ac-fld"><label>ژمارەی قیست</label><input type="number" id="acPlanCount" min="1" max="60" value="' + Number(plan.number_of_installments) + '"></div>'
                 + '<div class="ac-fld"><label>بەرواری دەستپێک</label><input type="date" id="acPlanStart" value="' + esc(plan.start_date) + '"></div>'
                 + '<div class="ac-fld-hint" id="acPlanComputed"></div>'
@@ -2358,7 +2367,11 @@
                 const down = Number($('acPlanDown').value) || 0;
                 const count = Math.max(1, Number($('acPlanCount').value) || 1);
                 const per = Math.max(0, total - down) / count;
-                $('acPlanComputed').textContent = 'بڕی هەر قیستێک (خۆکار دەژمێردرێت): ' + nf(per);
+                const onPlan = Math.max(0, total - down);
+                const tooMuch = canAct && fit.due !== null && fit.due !== undefined && onPlan > Number(fit.due) + 0.009;
+                $('acPlanComputed').textContent = 'بڕی هەر قیستێک (خۆکار دەژمێردرێت): ' + nf(per)
+                    + (tooMuch ? ' — ئاگاداربە: ' + nf(onPlan) + ' دەکەوێتە سەر قیست، بەڵام قەرزی ماوە تەنها ' + nf(fit.due) + 'ـە' : '');
+                $('acPlanComputed').style.color = tooMuch ? '#c50f1f' : '';
             };
             ['acPlanTotal', 'acPlanDown', 'acPlanCount'].forEach((id) => $(id).addEventListener('input', recompute));
             recompute();

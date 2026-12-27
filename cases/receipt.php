@@ -13,6 +13,7 @@ require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/CaseManager.php';
 require_once __DIR__ . '/../classes/Payment.php';
+require_once __DIR__ . '/../classes/PatientDebt.php';
 require_once __DIR__ . '/../classes/DentalChart.php';
 require_once __DIR__ . '/../classes/CaseInvoice.php';
 require_once __DIR__ . '/../classes/Settings.php';
@@ -133,8 +134,11 @@ foreach ($caseTreatments as $ct) {
     $groupedTreatments[$key]['total_price']    += $ct['final_price'];
 }
 
-$remaining     = (float)$case['total_amount'] - (float)$case['paid_amount'] - (float)$case['discount_amount'];
-$afterDiscount = (float)$case['total_amount'] - (float)$case['discount_amount'];
+// The discounts written on the case's receipts count too, so an approved case
+// prints exactly its debt (PatientDebt::byCase()['balance']).
+$caseDiscount  = min((float)$case['total_amount'], max((float)$case['discount_amount'], PatientDebt::byCase([$caseId])[$caseId]['discount']));
+$afterDiscount = (float)$case['total_amount'] - $caseDiscount;
+$remaining     = $afterDiscount - (float)$case['paid_amount'];
 
 // Amount of just the treatments on THIS sheet (equals the case total when
 // printing the whole case).
@@ -652,10 +656,10 @@ ob_start();
                 <span class="rc-label">کۆی گشتی :</span>
                 <span class="rc-total-box"><?= number_format($case['total_amount']) ?></span>
             </div>
-            <?php if ((float)$case['discount_amount'] > 0): ?>
+            <?php if ($caseDiscount > 0): ?>
             <div class="rc-total-row">
                 <span class="rc-label">داشکاندن :</span>
-                <span class="rc-total-box"><?= number_format($case['discount_amount']) ?></span>
+                <span class="rc-total-box"><?= number_format($caseDiscount) ?></span>
             </div>
             <div class="rc-total-row">
                 <span class="rc-label">دوای داشکاندن :</span>

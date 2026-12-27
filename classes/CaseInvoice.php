@@ -448,7 +448,7 @@ class CaseInvoice {
                 'id' => (int)$fresh['id'], 'expected' => $fresh['accounting_status']
             ]);
             if ($stmt->rowCount() !== 1) {
-                throw new Exception('Invoice state changed. Refresh and try again.');
+                throw new Exception('دۆخی وەسڵەکە گۆڕاوە. لاپەڕەکە نوێ بکەرەوە و دووبارە هەوڵ بدە');
             }
             AuditLog::logChange('invoice_sent', 'case_invoices', (int)$fresh['id'], $fresh, $changes, $userId);
             $this->db->commit();
@@ -758,14 +758,14 @@ class CaseInvoice {
                 ['id' => (int)$invoiceId, 'case_id' => (int)$caseId]
             );
             if (!$invoice) {
-                throw new Exception('Invoice not found.');
+                throw new Exception('وەسڵەکە نەدۆزرایەوە');
             }
             if ($invoice['accounting_status'] === 'approved') {
                 $this->db->rollback();
-                return ['success' => false, 'message' => 'This invoice is already approved.'];
+                return ['success' => false, 'message' => 'ئەم وەسڵە پێشتر پەسەندکراوە'];
             }
             if ($invoice['accounting_status'] !== 'sent') {
-                throw new Exception('Only an invoice sent to accounting can be approved.');
+                throw new Exception('تەنها ئەو وەسڵەی بۆ ژمێریاری نێردراوە پەسەند دەکرێت');
             }
             $changes = [
                 'accounting_status' => 'approved',
@@ -1100,7 +1100,7 @@ class CaseInvoice {
                 ['id' => (int)$invoiceId, 'case_id' => (int)$caseId]
             );
             if (!$invoice || $invoice['accounting_status'] !== 'sent') {
-                throw new Exception('Only an invoice awaiting review can be returned.');
+                throw new Exception('تەنها ئەو وەسڵەی چاوەڕوانی پێداچوونەوەیە دەگەڕێندرێتەوە');
             }
             $changes = [
                 'status' => 'draft',
@@ -1264,7 +1264,7 @@ class CaseInvoice {
                 $paid += $pendingDiscount + $pendingCash;
             }
             if ($total - $amount < $paid - 0.009) {
-                throw new Exception('Discount cannot reduce the invoice below payments already allocated to it.');
+                throw new Exception('داشکاندنەکە زۆرە: وەسڵەکە لەو پارەیە کەمتر دەبێتەوە کە پێشتر لەسەری دراوە');
             }
             $changes = [
                 'discount_amount' => round($amount, 2),
@@ -1496,10 +1496,10 @@ class CaseInvoice {
         $currentCovered = (float)($current['paid_amount'] ?? 0);
         $amount = round($target - $currentCovered, 2);
         if (abs($amount) <= 0.009) {
-            return ['success' => false, 'message' => 'No change was made.'];
+            return ['success' => false, 'message' => 'هیچ گۆڕانێک نەکراوە'];
         }
         if ($amount < 0) {
-            return ['success' => false, 'message' => 'Use payment reversal to reduce an amount already received.'];
+            return ['success' => false, 'message' => 'بۆ کەمکردنەوەی پارەیەکی وەرگیراو، پارەدانەکە هەڵبوەشێنەوە'];
         }
         return [
             'success' => true,

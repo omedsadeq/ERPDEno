@@ -9,6 +9,7 @@ require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/Permission.php';
 require_once __DIR__ . '/../classes/IncomeColumn.php';
+require_once __DIR__ . '/../classes/PatientDebt.php';
 require_once __DIR__ . '/../includes/search_helpers.php';
 
 $db = Database::getInstance();
@@ -187,9 +188,12 @@ $oldDebtCollected = $paidOldBalance + $installmentPaid;
 // this needs to still be correct next month, unlike a same-period-only
 // figure would be).
 $remainingRow = $db->fetch(
-    "SELECT COALESCE(SUM(GREATEST(0, inv.net - COALESCE(alloc.paid, 0))), 0) AS remaining
+    "SELECT COALESCE(SUM(GREATEST(0, inv.net - inv.received - COALESCE(alloc.paid, 0))), 0) AS remaining
      FROM (
-        SELECT ci.id, (ci.total_amount - ci.discount_amount) AS net
+        SELECT ci.id, (ci.total_amount - ci.discount_amount) AS net,
+               -- نەقدی لای دکتۆر، دراوی پێشوو و ئامانەت never become payments rows
+               GREATEST(0, COALESCE(ci.draft_received_amount, 0)) + GREATEST(0, COALESCE(ci.prior_paid_amount, 0))
+                 + GREATEST(0, COALESCE(ci.advance_paid_amount, 0)) AS received
         FROM case_invoices ci
         JOIN cases c ON c.id = ci.case_id
         JOIN patient_folders pf ON pf.id = c.folder_id
@@ -225,27 +229,15 @@ $generalExpense = (float)($db->fetch(
     ['uid' => $doctorId, 'from' => $dateFrom, 'to' => $dateTo]
 )['total'] ?? 0);
 
-// ── Debt patients: who still owes money from work billed in this range ──
+// ── Debt patients: who owes money for this doctor's work today, the same
+// number the debts page and the patient's own page say (PatientDebt) ──
 $debtRows = $db->fetchAll(
-    "SELECT p.id AS patient_id, p.full_name, pf.folder_name,
-            SUM(GREATEST(0, (ci.total_amount - ci.discount_amount) - COALESCE(alloc.paid, 0))) AS debt_amount
-     FROM case_invoices ci
-     JOIN cases c ON c.id = ci.case_id
-     JOIN patient_folders pf ON pf.id = c.folder_id
-     JOIN patients p ON p.id = pf.patient_id
-     LEFT JOIN (
-        SELECT pa.invoice_id, SUM(pa.allocated_amount) AS paid
-        FROM payment_allocations pa
-        JOIN payments pay ON pay.id = pa.payment_id
-        WHERE pay.status = 'approved'
-        GROUP BY pa.invoice_id
-     ) alloc ON alloc.invoice_id = ci.id
-     WHERE pf.doctor_id = :uid AND ci.accounting_status = 'approved'
-       AND ci.work_date BETWEEN :from AND :to
-     GROUP BY p.id, p.full_name, pf.id, pf.folder_name
-     HAVING debt_amount > 0.009
-     ORDER BY debt_amount DESC",
-    ['uid' => $doctorId, 'from' => $dateFrom, 'to' => $dateTo]
+    "SELECT p.id AS patient_id, p.full_name, p.patient_code, pd.total_debt AS debt_amount,
+            pd.case_debt, pd.xray_debt, pd.opening_debt, pd.credit_balance
+     FROM " . PatientDebt::tableSql((int)$doctorId) . " pd
+     JOIN patients p ON p.id = pd.patient_id
+     WHERE pd.total_debt > 0
+     ORDER BY pd.total_debt DESC, p.full_name"
 );
 $totalDebtPatients = count($debtRows);
 $debtPatients = array_slice($debtRows, 0, 10);
@@ -276,6 +268,7 @@ $activeFoldersResult = $db->fetchAll("SELECT pf.*, p.full_name as patient_name, 
     ORDER BY pf.updated_at DESC
     LIMIT 10", ['doctor_id' => $doctorId, 'from' => $dateFrom, 'to' => $rangeEnd]);
 $activeFolders = is_array($activeFoldersResult) ? $activeFoldersResult : [];
+$folderDebts = PatientDebt::byFolder(array_column($activeFolders, 'id'));
 
 // Get archived folders list (for modal), created in range
 $archivedFoldersResult = $db->fetchAll("SELECT pf.*, p.full_name as patient_name, p.patient_code,
@@ -296,6 +289,7 @@ $openCasesResult = $db->fetchAll("SELECT c.*, pf.folder_name, p.full_name as pat
     ORDER BY c.updated_at DESC
     LIMIT 10", ['doctor_id' => $doctorId, 'from' => $dateFrom, 'to' => $rangeEnd]);
 $openCases = is_array($openCasesResult) ? $openCasesResult : [];
+$caseDebts = PatientDebt::byCase(array_column($openCases, 'id'));
 
 // Get closed cases list (for modal), created in range
 $closedCasesResult = $db->fetchAll("SELECT c.*, pf.folder_name, p.full_name as patient_name, p.patient_code
@@ -1432,7 +1426,7 @@ function profileEsc($v)
                         </thead>
                         <tbody>
                             <?php foreach ($activeFolders as $folder):
-                                $folderRemaining = $folder['total_amount'] - $folder['paid_amount'] - $folder['discount_amount'];
+                                $folderRemaining = $folderDebts[(int)$folder['id']] ?? 0;
                             ?>
                             <tr>
                                 <td><?= htmlspecialchars($folder['patient_name']) ?></td>
@@ -1494,7 +1488,7 @@ function profileEsc($v)
                         </thead>
                         <tbody>
                             <?php foreach ($openCases as $case):
-                                $caseRemaining = $case['total_amount'] - $case['paid_amount'] - $case['discount_amount'];
+                                $caseRemaining = $caseDebts[(int)$case['id']]['balance'] ?? 0;
                             ?>
                             <tr>
                                 <td><?= htmlspecialchars($case['patient_name']) ?></td>
@@ -1524,6 +1518,7 @@ function profileEsc($v)
                     <h3 class="panel-title">
                         <i class="fas fa-user-clock"></i>
                         نەخۆشە قەرزارەکان
+                        <small style="font-weight:400;color:#888;font-size:11px;" title="قەرزی ئێستای نەخۆشەکان لەسەر ئیشی ئەم دکتۆرە، نەک تەنها ئیشی ئەم ماوەیە">(قەرزی ئێستا)</small>
                     </h3>
                     <span class="panel-badge"><?= $totalDebtPatients ?></span>
                 </div>
@@ -1538,10 +1533,10 @@ function profileEsc($v)
                         <?php foreach ($debtPatients as $dp): ?>
                         <div class="debt-item">
                             <div class="debt-patient">
-                                <span class="debt-patient-name"><?= htmlspecialchars($dp['full_name']) ?></span>
-                                <span class="debt-folder"><?= htmlspecialchars($dp['folder_name']) ?></span>
+                                <a class="debt-patient-name" href="<?= APP_URL ?>/patients/statement.php?patient_id=<?= (int)$dp['patient_id'] ?>" title="کەشف حساب"><?= htmlspecialchars($dp['full_name']) ?></a>
+                                <span class="debt-folder" dir="ltr"><?= htmlspecialchars($dp['patient_code'] ?? '') ?></span>
                             </div>
-                            <span class="debt-amount"><?= number_format($dp['debt_amount']) ?></span>
+                            <span class="debt-amount" title="<?= htmlspecialchars(PatientDebt::partsText($dp)) ?>"><?= number_format($dp['debt_amount']) ?></span>
                         </div>
                         <?php endforeach; ?>
                     </div>

@@ -8,7 +8,8 @@ require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/Patient.php';
-require_once __DIR__ . '/../classes/XrayManager.php';
+require_once __DIR__ . '/../classes/PatientDebt.php';
+require_once __DIR__ . '/../classes/Installment.php';
 require_once __DIR__ . '/../classes/DebtCollection.php';
 
 $auth = new Auth();
@@ -29,48 +30,9 @@ $db = Database::getInstance();
 $currentUser = $auth->getCurrentUser();
 $exportType = $_GET['type'] ?? 'excel'; // excel or pdf
 
-// Get all debtors.
-// Correlated subqueries (not JOIN+GROUP BY) so a patient's folder totals are
-// NOT multiplied by (#cases × #payments) — the old query inflated every total.
-// X-ray debt is included so the export matches the on-screen debt figure.
-// Task 15: total_debt is repointed to v_patient_financial_summary.case_balance
-// (the derived accounting ledger) — same view join as debts.php — so the
-// exported figure never disagrees with the mirror-free readers elsewhere.
-// Review fix (Finding 4): this export previously stayed gross (no credit
-// netting, and a bare SUM(xr.final_amount) for the x-ray part) while its host
-// page debts.php nets credit and (Finding 1) uses the true x-ray remaining
-// balance. total_debt now mirrors debts.php's exact formula — GREATEST(0,
-// case_balance + xray_remaining - COALESCE(credit,0)) — via the same
-// patient_credits LEFT JOIN and XrayManager::remainingAmountSql()/
-// remainingAmountJoinSql() helpers (Finding 1), and the HAVING filter nets
-// too: a patient whose credit fully covers their debt drops off the export
-// exactly as they drop off debts.php's list.
-$sql = "SELECT p.id, p.patient_code, p.full_name, p.phone, p.phone2,
-        GREATEST(0, COALESCE(vfs.case_balance, 0)
-         + COALESCE((SELECT SUM(" . XrayManager::remainingAmountSql('xr', 'pxd') . ") FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . " WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-         - COALESCE(pc.balance, 0)) as total_debt,
-        COALESCE((SELECT SUM(pf.total_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_amount,
-        COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_paid,
-        COALESCE((SELECT SUM(pf.discount_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_discount,
-        (SELECT COUNT(*) FROM installment_plans ip
-         INNER JOIN cases c ON ip.case_id = c.id
-         INNER JOIN patient_folders pf2 ON c.folder_id = pf2.id
-         WHERE pf2.patient_id = p.id AND ip.status = 'active') as has_installment_plan,
-        (SELECT COUNT(*) FROM installment_schedule isch
-         INNER JOIN installment_plans ip2 ON isch.plan_id = ip2.id
-         INNER JOIN cases c2 ON ip2.case_id = c2.id
-         INNER JOIN patient_folders pf3 ON c2.folder_id = pf3.id
-         WHERE pf3.patient_id = p.id
-         AND isch.status IN ('pending', 'partial')
-         AND isch.due_date < CURDATE()) as overdue_count
-        FROM patients p
-        LEFT JOIN v_patient_financial_summary vfs ON vfs.patient_id = p.id
-        LEFT JOIN patient_credits pc ON pc.patient_id = p.id
-        WHERE p.deleted_at IS NULL
-        HAVING total_debt > 0
-        ORDER BY total_debt DESC";
-
-$debtors = $db->fetchAll($sql);
+// The same rows, in the same order, as debts.php.
+(new Installment())->refreshStale();
+$debtors = PatientDebt::debtorList();
 $lastPayments = (new DebtCollection())->lastPayments(array_column($debtors, 'id'));
 
 if ($exportType === 'excel') {
@@ -91,15 +53,17 @@ if ($exportType === 'excel') {
         'کۆی گشتی',
         'بڕی دراو',
         'بڕی ماوە (قەرز)',
+        'قەرزەکە لە چی پێکهاتووە',
+        'قیستی دواکەوتوو',
         'جۆری قەرز',
         'دوایین پارەدان',
         'دۆخ'
-    ]);
+    ], ',', '"', '\\');
 
     // Data rows
     foreach ($debtors as $debtor) {
         $hasOverdue = $debtor['overdue_count'] > 0;
-        $hasInstallment = $debtor['has_installment_plan'] > 0;
+        $hasInstallment = $debtor['plans'] > 0;
         $status = $hasOverdue ? 'دواکەوتوو' : 'چالاک';
         $debtType = $hasInstallment ? 'قیستی مانگانە' : 'قەرزی ئاسایی';
         $lastPayment = DebtCollection::lastPaymentText($lastPayments[(int)$debtor['id']])[0] ?: '-';
@@ -108,13 +72,15 @@ if ($exportType === 'excel') {
             $debtor['patient_code'],
             $debtor['full_name'],
             $debtor['phone'],
-            number_format($debtor['total_amount']),
-            number_format($debtor['total_paid']),
+            number_format($debtor['billed_total']),
+            number_format($debtor['billed_paid']),
             number_format($debtor['total_debt']),
+            PatientDebt::partsText($debtor) ?: 'کەیس',
+            $debtor['overdue_amount'] > 0 ? number_format($debtor['overdue_amount']) : '-',
             $debtType,
             $lastPayment,
             $status
-        ]);
+        ], ',', '"', '\\');
     }
 
     fclose($output);
@@ -129,8 +95,8 @@ if ($exportType === 'excel') {
     $pdfService->setAuthor($currentUser['full_name']);
 
     $totalDebt = array_sum(array_column($debtors, 'total_debt'));
-    $totalAmount = array_sum(array_column($debtors, 'total_amount'));
-    $totalPaid = array_sum(array_column($debtors, 'total_paid'));
+    $totalAmount = array_sum(array_column($debtors, 'billed_total'));
+    $totalPaid = array_sum(array_column($debtors, 'billed_paid'));
 
     $html = '
     <!DOCTYPE html>
@@ -190,8 +156,8 @@ if ($exportType === 'excel') {
     $index = 1;
     foreach ($debtors as $debtor) {
         $hasOverdue = $debtor['overdue_count'] > 0;
-        $hasInstallment = $debtor['has_installment_plan'] > 0;
-        $status = $hasOverdue ? 'دواکەوتوو' : 'چالاک';
+        $hasInstallment = $debtor['plans'] > 0;
+        $status = $hasOverdue ? 'دواکەوتوو: ' . number_format($debtor['overdue_amount']) : 'چالاک';
         $debtType = $hasInstallment ? 'قیست' : 'ئاسایی';
         $rowClass = $hasOverdue ? 'overdue' : '';
 
@@ -200,9 +166,10 @@ if ($exportType === 'excel') {
             <td>' . htmlspecialchars($debtor['patient_code']) . '</td>
             <td>' . htmlspecialchars($debtor['full_name']) . '</td>
             <td>' . htmlspecialchars($debtor['phone']) . '</td>
-            <td>' . number_format($debtor['total_amount']) . '</td>
-            <td class="paid">' . number_format($debtor['total_paid']) . '</td>
-            <td class="debt">' . number_format($debtor['total_debt']) . '</td>
+            <td>' . number_format($debtor['billed_total']) . '</td>
+            <td class="paid">' . number_format($debtor['billed_paid']) . '</td>
+            <td class="debt">' . number_format($debtor['total_debt'])
+                . (($parts = PatientDebt::partsText($debtor)) !== '' ? '<br><span style="font-weight:normal;font-size:9px;color:#666;">' . $parts . '</span>' : '') . '</td>
             <td>' . $debtType . '</td>
             <td>' . $status . '</td>
         </tr>';

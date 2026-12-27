@@ -73,7 +73,10 @@ $waitingCount = 0;
 
 if ($isAdmin) {
     $pendingPayments = $db->count('payments', "status = 'pending'");
-    $sql = "SELECT COUNT(*) as count FROM installment_schedule WHERE status IN ('pending', 'partial', 'overdue') AND due_date < CURDATE()";
+    require_once __DIR__ . '/../classes/Installment.php';
+    $sql = "SELECT COUNT(*) as count FROM installment_schedule isch
+            JOIN installment_plans ip ON ip.id = isch.plan_id AND ip.status = 'active'
+            WHERE isch.due_date < CURDATE() AND " . Installment::rowDueSql('isch') . " > 0.009";
     $overdueInstallments = $db->fetch($sql)['count'];
 }
 

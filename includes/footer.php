@@ -255,9 +255,10 @@
             });
         }
 
-        // Format Number
+        // Format Number — the digits PHP's number_format() writes on the same page
+        // (this one loads last and replaces a page's own function of the same name)
         function formatNumber(num) {
-            return new Intl.NumberFormat('ar-IQ').format(num);
+            return new Intl.NumberFormat('en-US').format(Number(num) || 0);
         }
 
         // Format Currency

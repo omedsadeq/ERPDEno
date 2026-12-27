@@ -33,7 +33,8 @@ $page     = max(1, intval($_GET['page'] ?? 1));
 $perPage  = ITEMS_PER_PAGE;
 $offset   = ($page - 1) * $perPage;
 
-$where  = "fs.balance > 0 AND c.status != 'closed'";
+// A closed case that still owes is a debt like any other (PatientDebt counts it too).
+$where  = "fs.balance >= 1"; // PatientDebt::SMALLEST: a few fils left over are no debt
 $params = [];
 
 if ($search !== '') {
@@ -55,14 +56,17 @@ $totalPages  = max(1, ceil($totalCount / $perPage));
 $totalDebt   = $db->fetch("SELECT COALESCE(SUM(fs.balance),0) as t {$baseQuery}", $params)['t'] ?? 0;
 
 $debtCases = $db->fetchAll("
-    SELECT c.*, fs.total_invoiced AS total_amount,fs.total_discount AS discount_amount,
-           fs.paid_amount,fs.approved_amount, p.full_name AS patient_name, p.phone AS patient_phone,
+    SELECT c.*, pf.patient_id, fs.total_discount AS discount_amount,
+           fs.paid_amount, fs.approved_amount, p.full_name AS patient_name, p.phone AS patient_phone,
            u.full_name AS doctor_name,
            fs.balance AS remaining
     {$baseQuery}
     ORDER BY remaining DESC
     LIMIT {$perPage} OFFSET {$offset}
 ", $params);
+
+require_once __DIR__ . '/../classes/PatientDebt.php';
+$allDebt = PatientDebt::totals();
 ?>
 
 <style>
@@ -122,8 +126,14 @@ $debtCases = $db->fetchAll("
     <div class="stats-row">
         <div class="stat-card" style="border-right-color:#c50f1f;">
             <div class="stat-value" style="color:#c50f1f;"><?= number_format($totalDebt) ?> <small style="font-size:12px;font-weight:400;"></small></div>
-            <div class="stat-label">کۆی قەرزی ماوە</div>
+            <div class="stat-label"><?= $search !== '' ? 'قەرزی ئەم گەڕانە' : 'قەرزی کەیسەکان' ?></div>
         </div>
+        <?php if ($search === '' && ($allDebt['xray'] > 0 || $allDebt['opening'] > 0 || $allDebt['credit'] > 0)): ?>
+        <div class="stat-card" style="border-right-color:#8764b8;">
+            <div class="stat-value" style="color:#8764b8;"><?= number_format($allDebt['total']) ?></div>
+            <div class="stat-label">کۆی هەموو قەرز (<?= PatientDebt::partsText($allDebt) ?>)</div>
+        </div>
+        <?php endif; ?>
         <div class="stat-card" style="border-right-color:#e67e00;">
             <div class="stat-value" style="color:#e67e00;"><?= number_format($totalCount) ?></div>
             <div class="stat-label">ژمارەی کەیسەکان</div>
@@ -168,7 +178,7 @@ $debtCases = $db->fetchAll("
                     <th>نەخۆش</th>
                     <th>تێلیفۆن</th>
                     <th>دکتۆر</th>
-                    <th style="text-align:center;">کۆی گشتی</th>
+                    <th style="text-align:center;">کۆی گشتی (دوای داشکاندن)</th>
                     <th style="text-align:center;">وەرگیراو</th>
                     <th style="text-align:center;">ماوە</th>
                     <th style="text-align:center;">کردار</th>
@@ -179,10 +189,16 @@ $debtCases = $db->fetchAll("
             <?php foreach ($debtCases as $dc): ?>
             <tr>
                 <td style="color:#999;font-size:12px;"><?= $rowNum++ ?></td>
-                <td style="font-weight:600;"><?= htmlspecialchars($dc['patient_name']) ?></td>
+                <td style="font-weight:600;">
+                    <a href="<?= APP_URL ?>/patients/view.php?id=<?= (int)$dc['patient_id'] ?>" style="color:inherit;text-decoration:none;"><?= htmlspecialchars($dc['patient_name']) ?></a>
+                    <div style="font-size:11px;font-weight:400;color:#888;">کەیس <?= htmlspecialchars($dc['case_number']) ?><?= $dc['status'] === 'closed' ? ' · داخراوە' : '' ?></div>
+                </td>
                 <td style="font-size:12px;color:#555;"><?= htmlspecialchars($dc['patient_phone'] ?? '—') ?></td>
                 <td style="font-size:12px;color:#666;"><?= htmlspecialchars($dc['doctor_name']) ?></td>
-                <td style="text-align:center;font-weight:600;"><?= number_format($dc['total_amount']) ?></td>
+                <td style="text-align:center;font-weight:600;">
+                    <?= number_format($dc['approved_amount']) ?>
+                    <?php if ((float)$dc['discount_amount'] > 0): ?><div style="font-size:11px;font-weight:400;color:#888;">داشکاندن: <?= number_format($dc['discount_amount']) ?></div><?php endif; ?>
+                </td>
                 <td style="text-align:center;font-weight:600;color:#107c10;"><?= number_format($dc['paid_amount']) ?></td>
                 <td style="text-align:center;font-weight:700;color:#c50f1f;"><?= number_format($dc['remaining']) ?></td>
                 <td style="text-align:center;">

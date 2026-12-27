@@ -20,81 +20,87 @@ require_once __DIR__ . '/Database.php';
 require_once __DIR__ . '/Payment.php';
 require_once __DIR__ . '/CaseManager.php';
 require_once __DIR__ . '/XrayManager.php';
+require_once __DIR__ . '/AccountingLedger.php';
+require_once __DIR__ . '/PatientDebt.php';
 
 class DebtPayment {
     private $db;
+    private $ledger;
 
     public function __construct() {
         $this->db = Database::getInstance();
+        $this->ledger = new AccountingLedger();
     }
 
     /**
-     * Get all debt items for a patient ordered by date (oldest first)
-     * Returns a unified list of cases and x-rays with remaining amounts
+     * What a patient can pay a debt on, oldest first: every case and X-ray with
+     * something left. The amounts are PatientDebt's — `remaining` summed over
+     * the items is case + ئێکسڕەی of the patient's debt, to the dinar.
+     *
+     * `payable` is how much of it can be taken now. It is lower than `remaining`
+     * only while a discount request on the receipt still waits for a decision
+     * (AccountingLedger holds that part back).
+     *
+     * $doctorId: only that doctor's own work.
      */
-    public function getPatientDebtItems($patientId) {
-        $items = [];
-
-        // Get case debts ordered by folder and case creation date
-        $caseSql = "SELECT
-                    c.id as item_id,
+    public function getPatientDebtItems($patientId, ?int $doctorId = null) {
+        $scope = $doctorId !== null ? ' AND pf.doctor_id = ' . (int)$doctorId : '';
+        $items = $this->db->fetchAll(
+            "SELECT c.id as item_id,
                     'case' as item_type,
                     c.case_number as item_number,
-                    c.total_amount,
-                    c.paid_amount,
-                    c.discount_amount,
-                    (c.total_amount - c.paid_amount - c.discount_amount) as remaining,
+                    v.approved_amount as total_amount,
+                    v.paid_amount,
+                    v.total_discount as discount_amount,
+                    v.balance as remaining,
                     pf.id as folder_id,
                     pf.folder_name,
                     CONCAT(pf.folder_name, ' - ', c.case_number) as item_name,
                     LEAST(pf.created_at, c.created_at) as sort_date,
                     c.created_at as item_date
-                FROM cases c
-                INNER JOIN patient_folders pf ON c.folder_id = pf.id
-                WHERE pf.patient_id = :patient_id
-                AND (c.total_amount - c.paid_amount - c.discount_amount) > 0
-                ORDER BY pf.created_at ASC, c.created_at ASC";
-
-        $caseItems = $this->db->fetchAll($caseSql, ['patient_id' => $patientId]);
-        if (is_array($caseItems)) {
-            foreach ($caseItems as $item) {
-                $items[] = $item;
-            }
+             FROM v_case_financial_summary v
+             INNER JOIN cases c ON c.id = v.case_id
+             INNER JOIN patient_folders pf ON c.folder_id = pf.id
+             WHERE pf.patient_id = :patient_id AND v.balance >= " . PatientDebt::SMALLEST . "{$scope}
+             ORDER BY pf.created_at ASC, c.created_at ASC",
+            ['patient_id' => $patientId]
+        );
+        foreach ($items as &$item) {
+            $item['payable'] = min(
+                (float)$item['remaining'],
+                (float)$this->ledger->autoAllocate($item['item_id'], $item['remaining'], [], false, false)['allocated']
+            );
         }
+        unset($item);
 
-        // Get X-ray debts ordered by creation date. remaining must come from
-        // patient_xray_debts.remaining_amount (the source of truth for partial
-        // collections) rather than xr.final_amount, which is never mutated —
-        // falling back to final_amount only when no debt row exists yet
-        // (e.g. a request just flipped into a receivable debt status).
-        $xraySql = "SELECT
-                    xr.id as item_id,
+        $scope = $doctorId !== null ? ' AND xr.requested_by = ' . (int)$doctorId : '';
+        $left = XrayManager::remainingAmountSql('xr', 'pxd');
+        $xrays = $this->db->fetchAll(
+            "SELECT xr.id as item_id,
                     'xray' as item_type,
                     xr.request_number as item_number,
                     xr.final_amount as total_amount,
-                    0 as paid_amount,
+                    GREATEST(0, xr.final_amount - {$left}) as paid_amount,
                     COALESCE(xr.discount_amount, 0) as discount_amount,
-                    COALESCE(pxd.remaining_amount, xr.final_amount) as remaining,
+                    {$left} as remaining,
+                    {$left} as payable,
                     NULL as folder_id,
                     NULL as folder_name,
                     CONCAT('ئێکسڕەی - ', xr.request_number) as item_name,
                     xr.created_at as sort_date,
                     xr.created_at as item_date
-                FROM xray_requests xr
-                LEFT JOIN patient_xray_debts pxd ON pxd.request_id = xr.id
-                WHERE xr.patient_id = :patient_id
-                AND xr.status = 'completed'
-                AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")
-                ORDER BY xr.created_at ASC";
-
-        $xrayItems = $this->db->fetchAll($xraySql, ['patient_id' => $patientId]);
-        if (is_array($xrayItems)) {
-            foreach ($xrayItems as $item) {
+             FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . "
+             WHERE xr.patient_id = :patient_id AND " . XrayManager::debtWhereSql('xr') . "{$scope}
+             ORDER BY xr.created_at ASC",
+            ['patient_id' => $patientId]
+        );
+        foreach ($xrays as $item) {
+            if ((float)$item['remaining'] > 0) {
                 $items[] = $item;
             }
         }
 
-        // Sort all items by date (oldest first)
+        // Oldest first
         usort($items, function($a, $b) {
             return strtotime($a['sort_date']) - strtotime($b['sort_date']);
         });
@@ -103,72 +109,50 @@ class DebtPayment {
     }
 
     /**
-     * Get total debt amount for a patient
+     * How much money can be taken on this patient's debts now. Less than the
+     * debt when part of it is قەرزی کۆن (it belongs to no receipt, so no payment
+     * can be written on it) or waits for a discount decision.
      */
-    public function getPatientTotalDebt($patientId) {
-        $items = $this->getPatientDebtItems($patientId);
-        $total = 0;
-        foreach ($items as $item) {
-            $total += floatval($item['remaining']);
-        }
-        return $total;
+    public function payableTotal($patientId, ?int $doctorId = null) {
+        return round(array_sum(array_map(
+            static fn($item) => (float)$item['payable'],
+            $this->getPatientDebtItems($patientId, $doctorId)
+        )), 2);
     }
 
     /**
      * Preview payment distribution without actually making the payment
      * Useful for showing user how payment will be allocated
      */
-    public function previewDistribution($patientId, $amount) {
-        $items = $this->getPatientDebtItems($patientId);
+    public function previewDistribution($patientId, $amount, ?int $doctorId = null) {
+        $items = $this->getPatientDebtItems($patientId, $doctorId);
         $paidPool = floatval($amount);
         $allocations = [];
-        $totalDebt = 0;
+        $payable = 0;
 
         foreach ($items as $item) {
-            $totalDebt += floatval($item['remaining']);
+            $payable += (float)$item['payable'];
+            $remaining = (float)$item['remaining'];
+            $toPay = min($paidPool, (float)$item['payable']);
+            $allocations[] = [
+                'item' => $item,
+                'allocated' => $toPay,
+                'remaining_after' => $remaining - $toPay,
+                'status' => $toPay <= 0 ? 'unpaid' : ($toPay >= $remaining - 0.009 ? 'fully_paid' : 'partial')
+            ];
+            $paidPool -= $toPay;
         }
 
-        // Calculate allocations
-        foreach ($items as $item) {
-            $remaining = floatval($item['remaining']);
-
-            if ($paidPool <= 0) {
-                // No more money in pool, item unpaid
-                $allocations[] = [
-                    'item' => $item,
-                    'allocated' => 0,
-                    'remaining_after' => $remaining,
-                    'status' => 'unpaid'
-                ];
-            } else {
-                $toPay = min($paidPool, $remaining);
-                $remainingAfter = $remaining - $toPay;
-
-                $status = 'unpaid';
-                if ($toPay >= $remaining) {
-                    $status = 'fully_paid';
-                } else if ($toPay > 0) {
-                    $status = 'partial';
-                }
-
-                $allocations[] = [
-                    'item' => $item,
-                    'allocated' => $toPay,
-                    'remaining_after' => $remainingAfter,
-                    'status' => $status
-                ];
-
-                $paidPool -= $toPay;
-            }
-        }
-
-        // Calculate credit if overpaid
+        $debt = PatientDebt::of((int)$patientId, $doctorId);
         $credit = max(0, $paidPool);
+        $allocated = $amount - $credit;
 
         return [
-            'total_debt' => $totalDebt,
+            'total_debt' => $debt['total'],
+            'payable' => $payable,
             'payment_amount' => $amount,
-            'total_allocated' => $amount - $credit,
+            'total_allocated' => $allocated,
+            'debt_after' => max(0, $debt['total'] - $allocated),
             'credit' => $credit,
             'allocations' => $allocations
         ];
@@ -187,17 +171,16 @@ class DebtPayment {
     public function distributePayment($patientId, $amount, $paymentMethod = 'cash', $receivedBy = null, $notes = '') {
         try {
             $this->db->beginTransaction();
+            // One payment at a time for a patient: two people pressing «وەرگرتن»
+            // together must not both see the same debt.
+            $this->db->fetch('SELECT id FROM patients WHERE id = ? FOR UPDATE', [$patientId]);
 
             $items = $this->getPatientDebtItems($patientId);
             $paidPool = floatval($amount);
             $allocations = [];
-            $totalDebt = 0;
+            $payable = array_sum(array_column($items, 'payable'));
 
-            foreach ($items as $item) {
-                $totalDebt += floatval($item['remaining']);
-            }
-
-            if ($totalDebt <= 0) {
+            if ($payable <= 0) {
                 // No debt, entire amount goes to credit
                 $this->addPatientCredit($patientId, $amount, $receivedBy, $notes);
                 $this->db->commit();
@@ -219,12 +202,13 @@ class DebtPayment {
                 if ($paidPool <= 0) break;
 
                 $remaining = floatval($item['remaining']);
-                $toPay = min($paidPool, $remaining);
+                $toPay = min($paidPool, floatval($item['payable']));
 
                 if ($toPay > 0) {
+                    $paymentId = null;
                     // Apply payment based on item type
                     if ($item['item_type'] === 'case') {
-                        $this->applyCasePayment(
+                        $paymentId = $this->applyCasePayment(
                             $item['item_id'],
                             $toPay,
                             $paymentMethod,
@@ -238,7 +222,8 @@ class DebtPayment {
                             $toPay,
                             $receivedBy,
                             "پارەدانی قەرز (دابەشکراو) - " . $notes,
-                            $masterPaymentId
+                            $masterPaymentId,
+                            $paymentMethod
                         );
                     }
 
@@ -247,7 +232,8 @@ class DebtPayment {
                         'item_id' => $item['item_id'],
                         'item_name' => $item['item_name'],
                         'amount' => $toPay,
-                        'remaining_after' => $remaining - $toPay
+                        'remaining_after' => $remaining - $toPay,
+                        'payment_id' => $paymentId
                     ];
 
                     $paidPool -= $toPay;
@@ -332,6 +318,15 @@ class DebtPayment {
             throw new Exception("کەیس نەدۆزرایەوە");
         }
 
+        // The receipts this money is for are named, oldest first and approved only:
+        // a debt is on approved receipts, so paying it must not approve a receipt
+        // the accountant has not looked at yet.
+        $plan = $this->ledger->autoAllocate($caseId, $amount, [], false, false);
+        if (empty($plan['success'])) {
+            throw new Exception('لە کەیسی ' . $case['case_number'] . ' تەنها ' . number_format($plan['allocated'])
+                . ' وەردەگیرێت، چونکە بەشەکەی تر چاوەڕوانی بڕیاری داشکاندنە');
+        }
+
         $method = in_array($paymentMethod, ['cash', 'card', 'transfer', 'other'], true) ? $paymentMethod : 'other';
         $payment = new Payment();
         $result = $payment->directPayment([
@@ -339,6 +334,7 @@ class DebtPayment {
             'amount'         => $amount,
             'payment_type'   => 'cash', // booked collection of existing debt
             'payment_method' => $method,
+            'allocations'    => array_column($plan['allocations'], 'amount', 'invoice_id'),
             'notes'          => $notes,
             'received_by'    => $receivedBy,
         ], $receivedBy);
@@ -359,7 +355,7 @@ class DebtPayment {
      * flips to 'paid' — via XrayManager::markDebtSettled — once the debt
      * reaches zero remaining.
      */
-    private function applyXrayPayment($xrayId, $amount, $receivedBy, $notes, $masterPaymentId = null) {
+    private function applyXrayPayment($xrayId, $amount, $receivedBy, $notes, $masterPaymentId = null, $paymentMethod = 'cash') {
         // Get xray details
         $xray = $this->db->fetch("SELECT * FROM xray_requests WHERE id = :id", ['id' => $xrayId]);
         if (!$xray) {
@@ -390,7 +386,8 @@ class DebtPayment {
         $this->db->insert('xray_debt_payments', [
             'debt_id' => $debt['id'],
             'amount' => $applied,
-            'payment_method' => 'cash',
+            // The column knows cash, card and transfer only.
+            'payment_method' => in_array($paymentMethod, ['card', 'transfer'], true) ? $paymentMethod : 'cash',
             'received_by' => $receivedBy,
             'notes' => $notes
         ]);
@@ -476,26 +473,32 @@ class DebtPayment {
      * Use patient credit toward debt
      */
     public function useCredit($patientId, $amount, $usedBy, $notes = '') {
-        $currentCredit = $this->getPatientCredit($patientId);
+        // All or nothing: the debt goes down and the balance goes down together.
+        $this->db->beginTransaction();
+        try {
+            $row = $this->db->fetch(
+                "SELECT balance FROM patient_credits WHERE patient_id = :patient_id FOR UPDATE",
+                ['patient_id' => $patientId]
+            );
+            $currentCredit = (float)($row['balance'] ?? 0);
+            if ($currentCredit <= 0.009) {
+                throw new Exception('هیچ باڵانسێک نییە');
+            }
+            // Never more than there is to pay: the rest stays the patient's balance.
+            $toUse = round(min((float)$amount, $currentCredit, $this->payableTotal($patientId)), 2);
+            if ($toUse <= 0) {
+                throw new Exception('هیچ قەرزێک نییە کە باڵانسەکەی لەسەر دابنرێت');
+            }
 
-        if ($currentCredit <= 0) {
-            return ['success' => false, 'message' => 'هیچ باڵانسێک نییە'];
-        }
+            $result = $this->distributePayment($patientId, $toUse, 'credit', $usedBy, 'بەکارهێنانی باڵانس - ' . $notes);
+            if (empty($result['success'])) {
+                throw new Exception($result['message']);
+            }
 
-        $toUse = min($amount, $currentCredit);
-
-        // Apply as payment
-        $result = $this->distributePayment($patientId, $toUse, 'credit', $usedBy, 'بەکارهێنانی باڵانس - ' . $notes);
-
-        if ($result['success']) {
-            // Deduct from credit
-            $newBalance = $currentCredit - $toUse;
             $this->db->update('patient_credits', [
-                'balance' => $newBalance,
+                'balance' => round($currentCredit - $toUse, 2),
                 'updated_at' => date('Y-m-d H:i:s')
             ], 'patient_id = :patient_id', ['patient_id' => $patientId]);
-
-            // Log credit usage
             $this->db->insert('patient_credit_logs', [
                 'patient_id' => $patientId,
                 'amount' => -$toUse,
@@ -504,9 +507,12 @@ class DebtPayment {
                 'performed_by' => $usedBy,
                 'created_at' => date('Y-m-d H:i:s')
             ]);
+            $this->db->commit();
+            return $result;
+        } catch (Exception $e) {
+            $this->db->rollback();
+            return ['success' => false, 'message' => $e->getMessage()];
         }
-
-        return $result;
     }
 
     /**
@@ -524,35 +530,22 @@ class DebtPayment {
     }
 
     /**
-     * Get debt summary for a patient
+     * A patient's debt and what it is made of. The figures are PatientDebt's,
+     * so the pay window opens with the number the list showed.
      */
-    public function getDebtSummary($patientId) {
-        $items = $this->getPatientDebtItems($patientId);
-        $credit = $this->getPatientCredit($patientId);
-
-        $totalDebt = 0;
-        $caseDebt = 0;
-        $xrayDebt = 0;
-        $itemCount = count($items);
-
-        foreach ($items as $item) {
-            $remaining = floatval($item['remaining']);
-            $totalDebt += $remaining;
-
-            if ($item['item_type'] === 'case') {
-                $caseDebt += $remaining;
-            } else {
-                $xrayDebt += $remaining;
-            }
-        }
+    public function getDebtSummary($patientId, ?int $doctorId = null) {
+        $debt = PatientDebt::of((int)$patientId, $doctorId);
+        $items = $this->getPatientDebtItems($patientId, $doctorId);
 
         return [
-            'total_debt' => $totalDebt,
-            'case_debt' => $caseDebt,
-            'xray_debt' => $xrayDebt,
-            'credit_balance' => $credit,
-            'net_debt' => max(0, $totalDebt - $credit),
-            'item_count' => $itemCount,
+            'total_debt' => $debt['gross'],
+            'case_debt' => $debt['case'],
+            'xray_debt' => $debt['xray'],
+            'opening_debt' => $debt['opening'],
+            'credit_balance' => $debt['credit'],
+            'net_debt' => $debt['total'],
+            'payable' => round(array_sum(array_column($items, 'payable')), 2),
+            'item_count' => count($items),
             'items' => $items
         ];
     }

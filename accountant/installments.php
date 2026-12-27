@@ -30,6 +30,9 @@ if (!$isAccountant && !$isAdmin) {
 }
 
 $installmentManager = new Installment();
+// Older plans are lined up once with what their receipt really says is owed.
+$installmentManager->refreshStale();
+$rowDue = Installment::rowDueSql('sch');
 
 $filter  = $_GET['filter'] ?? 'active';
 $search  = trim($_GET['search'] ?? '');
@@ -40,7 +43,9 @@ $offset  = ($page - 1) * $perPage;
 // Build query based on filter
 $extraWhere = '';
 if ($filter === 'overdue') {
-    $extraWhere = "AND EXISTS (SELECT 1 FROM installment_schedule sch WHERE sch.plan_id = ip.id AND sch.status IN ('pending','partial') AND sch.due_date < CURDATE())";
+    $extraWhere = "AND ip.status = 'active' AND EXISTS (SELECT 1 FROM installment_schedule sch WHERE sch.plan_id = ip.id AND sch.due_date < CURDATE() AND {$rowDue} > 0.009)";
+} elseif ($filter === 'pending') {
+    $extraWhere = "AND ip.status = 'pending'";
 } elseif ($filter === 'completed') {
     $extraWhere = "AND ip.status = 'completed'";
 } elseif ($filter === 'active') {
@@ -50,8 +55,12 @@ if ($filter === 'overdue') {
 $searchWhere = '';
 $params      = [];
 if ($search !== '') {
-    $searchWhere = "AND (p.full_name LIKE :search OR p.phone LIKE :search)";
-    $params['search'] = "%{$search}%";
+    // One placeholder per field: a repeated name is refused by the database driver.
+    $searchWhere = "AND (p.full_name LIKE :s1 OR p.phone LIKE :s2 OR p.phone2 LIKE :s3 OR p.patient_code LIKE :s4 OR c.case_number LIKE :s5)";
+    $like = '%' . strtr($search, ['٠'=>'0','١'=>'1','٢'=>'2','٣'=>'3','٤'=>'4','٥'=>'5','٦'=>'6','٧'=>'7','٨'=>'8','٩'=>'9']) . '%';
+    foreach (['s1', 's2', 's3', 's4', 's5'] as $key) {
+        $params[$key] = $like;
+    }
 }
 
 $baseQuery = "
@@ -76,9 +85,11 @@ $plans = $db->fetchAll("
 ", $params);
 
 // Stats
-$activePlans  = $db->count('installment_plans', "status = 'active'");
-$overduePlans = $db->fetch("SELECT COUNT(DISTINCT plan_id) as cnt FROM installment_schedule WHERE status IN ('pending','partial') AND due_date < CURDATE()")['cnt'] ?? 0;
-$totalOutstanding = $db->fetch("SELECT COALESCE(SUM(remaining_amount),0) as t FROM installment_plans WHERE status='active'")['t'] ?? 0;
+$planStats = $installmentManager->getStatistics();
+$activePlans = $planStats['active_plans'];
+$totalOutstanding = $planStats['total_remaining'];
+$overduePlans = count(array_unique(array_column($installmentManager->getOverdue(), 'plan_id')));
+$pendingPlans = $db->count('installment_plans', "status = 'pending'");
 ?>
 
 <style>
@@ -161,12 +172,21 @@ $totalOutstanding = $db->fetch("SELECT COALESCE(SUM(remaining_amount),0) as t FR
             <div class="stat-value"><?= number_format($totalOutstanding) ?> <small style="font-size:13px;font-weight:500;"></small></div>
             <div class="stat-label">ماوەی کۆی گشتی</div>
         </div>
+        <div class="stat-card red">
+            <div class="stat-value"><?= number_format($planStats['overdue_amount']) ?></div>
+            <div class="stat-label">پارەی دواکەوتوو</div>
+        </div>
+        <div class="stat-card blue">
+            <div class="stat-value"><?= number_format($planStats['due_this_month']) ?></div>
+            <div class="stat-label">ماوەی قیستی ئەم مانگە</div>
+        </div>
     </div>
 
     <!-- Filter Tabs -->
     <div class="tab-group">
         <a href="?filter=active&search=<?= urlencode($search) ?>"   class="tab-btn <?= $filter==='active'?'active':'' ?>"><i class="fas fa-check-circle"></i> چالاک</a>
         <a href="?filter=overdue&search=<?= urlencode($search) ?>"  class="tab-btn <?= $filter==='overdue'?'active':'' ?>"><i class="fas fa-exclamation-circle"></i> دواکەوتوو</a>
+        <a href="?filter=pending&search=<?= urlencode($search) ?>"  class="tab-btn <?= $filter==='pending'?'active':'' ?>"><i class="fas fa-hourglass-half"></i> چاوەڕوانی پەسەند<?= $pendingPlans ? ' (' . number_format($pendingPlans) . ')' : '' ?></a>
         <a href="?filter=completed&search=<?= urlencode($search) ?>" class="tab-btn <?= $filter==='completed'?'active':'' ?>"><i class="fas fa-flag-checkered"></i> تەواوبوو</a>
         <a href="?filter=&search=<?= urlencode($search) ?>"          class="tab-btn <?= $filter===''?'active':'' ?>"><i class="fas fa-list"></i> هەموو</a>
     </div>
@@ -178,7 +198,7 @@ $totalOutstanding = $db->fetch("SELECT COALESCE(SUM(remaining_amount),0) as t FR
             <div class="filters-row">
                 <div class="filter-group" style="flex:1;min-width:220px;">
                     <label>گەڕان</label>
-                    <input type="text" name="search" value="<?= htmlspecialchars($search) ?>" placeholder="گەڕان بە ناو یان تێلیفۆن...">
+                    <input type="text" name="search" value="<?= htmlspecialchars($search) ?>" placeholder="ناو، تێلیفۆن، کۆدی نەخۆش یان ژمارەی کەیس...">
                 </div>
                 <button type="submit" class="btn-filter">
                     <i class="fas fa-search"></i> گەڕان
@@ -223,8 +243,15 @@ $totalOutstanding = $db->fetch("SELECT COALESCE(SUM(remaining_amount),0) as t FR
             <?php
             $summary = $installmentManager->getPlanSummary($plan['id']);
             $planPaid = $summary['total_paid'] ?? 0;
-            $remaining = $summary['remaining_balance'] ?? ($plan['total_amount'] - $planPaid);
-            $isOverdue = $db->count('installment_schedule', "plan_id={$plan['id']} AND status IN ('pending','partial') AND due_date < CURDATE()") > 0;
+            $remaining = $summary['remaining_balance'] ?? 0;
+            $waived = $summary['waived_amount'] ?? 0;
+            $isOverdue = $plan['status'] === 'active' && ($summary['overdue_amount'] ?? 0) > 0.009;
+            // A waiting plan has moved no money yet: show today's debt and the terms that fit it.
+            $fit = $plan['status'] === 'pending' ? $installmentManager->suggestTerms((int)$plan['id']) : null;
+            if ($fit) {
+                $planPaid = $fit['received'] ?? 0;
+                $remaining = $fit['due'] ?? $plan['total_amount'];
+            }
             ?>
             <tr <?= $isOverdue ? 'class="overdue-row"' : '' ?>>
                 <td style="color:#888;font-size:12px;"><?= $offset + $i + 1 ?></td>
@@ -242,14 +269,25 @@ $totalOutstanding = $db->fetch("SELECT COALESCE(SUM(remaining_amount),0) as t FR
                 <td style="color:#555;font-size:12px;"><?= htmlspecialchars($plan['doctor_name']) ?></td>
                 <td style="text-align:center;font-weight:600;"><?= number_format($plan['total_amount']) ?> <small style="color:#888;"></small></td>
                 <td style="text-align:center;font-weight:600;color:#107c10;"><?= number_format($planPaid) ?> <small style="color:#888;"></small></td>
-                <td style="text-align:center;font-weight:700;color:<?= $remaining > 0 ? '#c50f1f' : '#107c10' ?>;"><?= number_format($remaining) ?> <small style="font-weight:400;"></small></td>
+                <td style="text-align:center;font-weight:700;color:<?= $remaining > 0 ? '#c50f1f' : '#107c10' ?>;">
+                    <?= number_format($remaining) ?>
+                    <?php if ($isOverdue): ?><div style="font-size:11px;font-weight:600;">دواکەوتوو: <?= number_format($summary['overdue_amount']) ?></div><?php endif; ?>
+                    <?php if ($waived > 0.009 && $plan['status'] !== 'pending'): ?><div style="font-size:11px;font-weight:400;color:#757575;" title="بەهۆی داشکاندن یان گۆڕانی نرخەوە لەسەر نەخۆش نەماوە"><?= number_format($waived) ?> لابراوە</div><?php endif; ?>
+                </td>
                 <td style="text-align:center;">
                     <?php if ($plan['status'] === 'active'): ?>
                     <span class="status-badge badge-active"><i class="fas fa-circle" style="font-size:7px;"></i> چالاک</span>
                     <?php elseif ($plan['status'] === 'completed'): ?>
                     <span class="status-badge badge-completed"><i class="fas fa-check-circle" style="font-size:10px;"></i> تەواوبوو</span>
+                    <?php elseif ($fit): ?>
+                    <span class="status-badge" style="background:#fff4e5;color:#b45309;"><i class="fas fa-hourglass-half" style="font-size:10px;"></i> چاوەڕوانی پەسەند</span>
+                    <div style="font-size:11px;margin-top:4px;color:<?= $fit['changed'] || $fit['settled'] ? '#c50f1f' : '#107c10' ?>;">
+                        <?php if ($fit['settled']): ?>هەموو پارەکە دراوە، قیستی ناوێت
+                        <?php elseif ($fit['changed']): ?>بیکە بە: کۆ <?= number_format($fit['total_amount']) ?>، پێشەکی <?= number_format($fit['down_payment']) ?>
+                        <?php else: ?>لەگەڵ قەرزەکە یەک دەگرێتەوە<?php endif; ?>
+                    </div>
                     <?php else: ?>
-                    <span style="color:#888;">—</span>
+                    <span class="status-badge" style="background:#f3f4f6;color:#6b7280;"><?= ['cancelled' => 'هەڵوەشاوە', 'rejected' => 'ڕەتکراوە'][$plan['status']] ?? '—' ?></span>
                     <?php endif; ?>
                 </td>
                 <td style="text-align:center;">

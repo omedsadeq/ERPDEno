@@ -38,8 +38,10 @@ $sql = "SELECT xr.*,
         COALESCE(xed.name, u.full_name) as doctor_name,
         xed.name as external_doctor_name,
         cu.full_name as completed_by_name,
-        pu.full_name as paid_by_name
+        pu.full_name as paid_by_name,
+        CASE WHEN xr.payment_status = 'paid' THEN 0 ELSE " . XrayManager::remainingAmountSql('xr', 'pxd') . " END AS debt_left
         FROM xray_requests xr
+        " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . "
         LEFT JOIN patients p ON xr.patient_id = p.id
         LEFT JOIN users u ON xr.requested_by = u.id
         LEFT JOIN xray_external_doctors xed ON xed.id = xr.external_doctor_id
@@ -86,7 +88,9 @@ foreach ($paidRequests as $req) {
         $totalPaid += ($req['final_amount'] ?? $req['amount']);
         $countPaid++;
     } else {
-        $totalDebt += ($req['final_amount'] ?? $req['amount']);
+        // Only what is still owed is a debt; the rest of it has been paid since.
+        $totalDebt += (float)$req['debt_left'];
+        $totalPaid += max(0, (float)($req['final_amount'] ?? $req['amount']) - (float)$req['debt_left']);
         $countDebt++;
     }
     $totalDiscount += ($req['discount_amount'] ?? 0);
@@ -543,6 +547,9 @@ require_once __DIR__ . '/../includes/header.php';
                         <span class="ph-amount <?= $req['payment_status'] === 'paid' ? 'positive' : 'negative' ?>">
                             <?= number_format($req['final_amount'] ?? $req['amount']) ?>
                         </span>
+                        <?php if ($req['payment_status'] !== 'paid' && (float)$req['debt_left'] < (float)($req['final_amount'] ?? $req['amount']) - 0.009): ?>
+                        <small style="display:block;color:#757575;"><?= (float)$req['debt_left'] > 0.009 ? 'ماوە: ' . number_format($req['debt_left']) : 'هەمووی دراوەتەوە' ?></small>
+                        <?php endif; ?>
                     </td>
                     <td>
                         <span class="ph-status-badge <?= $req['payment_status'] ?>">

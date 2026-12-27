@@ -107,7 +107,10 @@ try {
                 echo json_encode(fa_fail($result, $invoiceManager->getById($invoiceId), 'accounting_status', 'sent'), JSON_UNESCAPED_UNICODE);
                 break;
             }
-            echo json_encode(['ok' => true, 'invoice' => $result['invoice'] ?? null], JSON_UNESCAPED_UNICODE);
+            // A receipt the doctor sent «بە قیست» starts its plan with it; no second approval to forget.
+            $planId = $installmentManager->activateWithInvoice($invoiceId, $actorId);
+            echo json_encode(['ok' => true, 'invoice' => $result['invoice'] ?? null]
+                + ($planId ? ['installment_activated' => $planId, 'message' => 'وەسڵ پەسەندکرا و پلانی قیستەکەی دەستی پێکرد'] : []), JSON_UNESCAPED_UNICODE);
             break;
         }
 

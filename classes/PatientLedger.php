@@ -36,6 +36,7 @@
  */
 require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/Database.php';
+require_once __DIR__ . '/XrayManager.php';
 
 class PatientLedger
 {
@@ -303,11 +304,19 @@ class PatientLedger
         }
 
         // X-ray debt only — cash/free X-rays never became debt, so they never
-        // move this balance (see the class-level note).
+        // move this balance (see the class-level note). The same requests
+        // PatientDebt counts: an agreed debt is owed even before it has a debt
+        // row of its own, and of a cancelled one only the part he really paid
+        // is left (its payments stand beside it).
         $xrParams = ['pid' => $patientId];
-        $xrSql = "SELECT pxd.id, pxd.amount, pxd.created_at, xr.request_number, xr.xray_type
-                   FROM patient_xray_debts pxd JOIN xray_requests xr ON xr.id = pxd.request_id
-                   WHERE pxd.patient_id = :pid";
+        $xrSql = "SELECT pxd.id,
+                          CASE WHEN " . XrayManager::debtWhereSql('xr') . " OR xr.payment_status = 'paid'
+                               THEN COALESCE(pxd.amount, xr.final_amount)
+                               ELSE GREATEST(0, pxd.amount - pxd.remaining_amount) END AS amount,
+                          COALESCE(pxd.created_at, xr.created_at) AS created_at, xr.request_number, xr.xray_type
+                   FROM xray_requests xr LEFT JOIN patient_xray_debts pxd ON pxd.request_id = xr.id
+                   WHERE xr.patient_id = :pid
+                     AND (pxd.id IS NOT NULL OR (" . XrayManager::debtWhereSql('xr') . "))";
         if ($doctorUserId !== null) {
             $xrSql .= ' AND xr.requested_by = :did';
             $xrParams['did'] = $doctorUserId;
@@ -315,6 +324,9 @@ class PatientLedger
         $xrayDebts = $this->db->fetchAll($xrSql, $xrParams);
         $debtRef = [];
         foreach ($xrayDebts as $xd) {
+            if ((float)$xd['amount'] <= 0.009) {
+                continue;
+            }
             $debtRef[(int)$xd['id']] = $xd['request_number'];
             $rows[] = [
                 'entry_date' => $xd['created_at'],

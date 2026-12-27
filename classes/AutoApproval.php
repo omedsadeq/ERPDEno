@@ -25,6 +25,7 @@ require_once __DIR__ . '/Database.php';
 require_once __DIR__ . '/Settings.php';
 require_once __DIR__ . '/AuditLog.php';
 require_once __DIR__ . '/CaseInvoice.php';
+require_once __DIR__ . '/Installment.php';
 require_once __DIR__ . '/Notification.php';
 
 class AutoApproval
@@ -118,6 +119,8 @@ class AutoApproval
             $invoiceManager = new CaseInvoice();
             $approved = 0;
             $byIntent = ['cash' => 0, 'debt' => 0, 'installment' => 0];
+            $installments = new Installment();
+            $plansStarted = 0;
             $failed = [];
             foreach ($rows as $row) {
                 try {
@@ -137,6 +140,10 @@ class AutoApproval
                     if (isset($byIntent[$intent])) {
                         $byIntent[$intent]++;
                     }
+                    // The plan the doctor sent with the receipt starts with it.
+                    if ($intent === 'installment' && $installments->activateWithInvoice((int)$row['id'], null)) {
+                        $plansStarted++;
+                    }
                 } else {
                     $failed[] = ['invoice_no' => $row['invoice_no'], 'message' => (string)($result['message'] ?? '')];
                 }
@@ -149,6 +156,7 @@ class AutoApproval
                 'found'     => count($rows),
                 'approved'  => $approved,
                 'by_intent' => $byIntent,
+                'plans_started' => $plansStarted,
                 'failed'    => $failed,
             ];
             Settings::set(self::LAST_RUN, $day, 'text');
@@ -171,7 +179,8 @@ class AutoApproval
         $message = $summary['approved'] . ' وەسڵ خۆکار پەسەندکرا'
             . ' (نەقد ' . $summary['by_intent']['cash']
             . '، قەرز ' . $summary['by_intent']['debt']
-            . '، قیست ' . $summary['by_intent']['installment'] . ')';
+            . '، قیست ' . $summary['by_intent']['installment'] . ')'
+            . (!empty($summary['plans_started']) ? '، و ' . $summary['plans_started'] . ' پلانی قیست دەستی پێکرد' : '');
         if ($summary['failed']) {
             $message .= ' — ' . count($summary['failed']) . ' وەسڵ پەسەند نەکرا و لای ژمێریار ماوەتەوە: '
                 . implode('، ', array_slice(array_column($summary['failed'], 'invoice_no'), 0, 10));

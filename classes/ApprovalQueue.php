@@ -1067,7 +1067,7 @@ class ApprovalQueue
             case 'installment': return $this->detailInstallment($id);
             case 'xray':        return $this->detailXray($id);
             case 'station':     return $this->detailStation($id);
-            default:            return ['success' => false, 'message' => 'Unknown kind'];
+            default:            return ['success' => false, 'message' => 'جۆری داواکارییەکە نەناسراوە'];
         }
     }
 
@@ -1356,6 +1356,8 @@ class ApprovalQueue
                 'start_date'             => $plan['start_date'] ?? null,
                 'total_amount'           => $plan['total_amount'] ?? null,
             ],
+            // The same terms brought up to today's debt; the form opens with these.
+            'suggested_terms' => $installment->suggestTerms($id),
             'invoice_remaining' => $eligibility,
             'patient' => $patient,
             'patient_id' => $patient['id'] ?? null,
@@ -1455,7 +1457,7 @@ class ApprovalQueue
             [$id]
         );
         if (!$wr) {
-            return ['success' => false, 'message' => 'Not found'];
+            return ['success' => false, 'message' => 'نەدۆزرایەوە'];
         }
         // Review fix: was a gross mirror-column sum (cases.total_amount -
         // paid_amount - discount_amount, no x-ray, no credit netting) —

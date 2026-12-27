@@ -7,7 +7,7 @@
 require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/Database.php';
 require_once __DIR__ . '/DoctorSchedule.php';
-require_once __DIR__ . '/XrayManager.php';
+require_once __DIR__ . '/PatientDebt.php';
 
 class Appointment {
     private $db;
@@ -124,15 +124,10 @@ class Appointment {
                 u.full_name as doctor_name,
                 caller.full_name AS called_to_center_by_name,
                 wt.work_name AS work_type_name,
-                (
-                    COALESCE((SELECT SUM(pf.total_amount - pf.paid_amount - pf.discount_amount)
-                              FROM patient_folders pf WHERE pf.patient_id = a.patient_id), 0)
-                  + COALESCE((SELECT SUM(xr.final_amount)
-                              FROM xray_requests xr WHERE xr.patient_id = a.patient_id
-                              AND xr.status='completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-                ) AS total_debt
+                COALESCE(pd.total_debt, 0) AS total_debt
                 FROM appointments a
                 LEFT JOIN patients p ON a.patient_id = p.id
+                LEFT JOIN " . PatientDebt::tableSql() . " pd ON pd.patient_id = p.id
                 LEFT JOIN users u ON a.doctor_id = u.id
                 LEFT JOIN users caller ON a.called_to_center_by = caller.id
                 LEFT JOIN work_types wt ON wt.id = a.work_type_id
@@ -156,15 +151,10 @@ class Appointment {
                 u.full_name as doctor_name,
                 caller.full_name AS called_to_center_by_name,
                 wt.work_name AS work_type_name,
-                (
-                    COALESCE((SELECT SUM(pf.total_amount - pf.paid_amount - pf.discount_amount)
-                              FROM patient_folders pf WHERE pf.patient_id = a.patient_id), 0)
-                  + COALESCE((SELECT SUM(xr.final_amount)
-                              FROM xray_requests xr WHERE xr.patient_id = a.patient_id
-                              AND xr.status='completed' AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")), 0)
-                ) AS total_debt
+                COALESCE(pd.total_debt, 0) AS total_debt
                 FROM appointments a
                 LEFT JOIN patients p ON a.patient_id = p.id
+                LEFT JOIN " . PatientDebt::tableSql() . " pd ON pd.patient_id = p.id
                 LEFT JOIN users u ON a.doctor_id = u.id
                 LEFT JOIN users caller ON a.called_to_center_by = caller.id
                 LEFT JOIN work_types wt ON wt.id = a.work_type_id
