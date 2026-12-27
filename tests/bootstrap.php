@@ -144,6 +144,18 @@ for ($pass = 0; $pass < 5; $pass++) {
 }
 ini_set('error_log', $prevErrorLog);
 
+// The same ordering gap, but silent: a view's FIRST version fails on pass 1 (a
+// table it reads is not there yet) and lands on pass 2, on top of the newer
+// versions that had already applied — so v_case_financial_summary ended up
+// without chair cash, دراوی پێشوو and ئامانەت, unlike the live database. Put each
+// view back to its newest definition.
+$latestViews = [];
+foreach (glob(__DIR__ . '/../database/migrations/20*.sql') ?: [] as $file) {
+    preg_match_all('/^CREATE OR REPLACE VIEW\s+(\w+)\s.*?;\s*$/ms', file_get_contents($file), $m, PREG_SET_ORDER);
+    foreach ($m as $view) { $latestViews[$view[1]] = $view[0]; }
+}
+foreach ($latestViews as $viewSql) { Database::getInstance()->getConnection()->exec($viewSql); }
+
 // A few migrations end with `DEFAULT CHARSET=utf8mb4` and no COLLATE (e.g.
 // create_work_types_table.sql, create_xray_pricing_table.sql). That does NOT
 // inherit the database default — MariaDB applies the *server* default for the

@@ -13,6 +13,7 @@ require_once __DIR__ . '/classes/Auth.php';
 require_once __DIR__ . '/classes/Patient.php';
 require_once __DIR__ . '/classes/Installment.php';
 require_once __DIR__ . '/classes/XrayManager.php';
+require_once __DIR__ . '/classes/DebtCollection.php';
 
 $db = Database::getInstance();
 $auth = new Auth();
@@ -67,7 +68,7 @@ $expectedRevenue = $installmentStats['due_this_month'] ?? 0;
 
 // Get all debtors (patients with debt)
 // Fixed: Removed LEFT JOIN on payments to avoid cartesian product causing incorrect SUM values
-// Last payment date is now retrieved via subquery
+// Last payment date comes from DebtCollection::lastPayments(), as on the call list
 // Added: X-ray debt is now included in total debt calculation
 // Task 15: folder_debt/total_debt (the money-critical "how much do they owe"
 // figures) are repointed to v_patient_financial_summary.case_balance (the
@@ -107,10 +108,6 @@ $sql = "SELECT p.id, p.patient_code, p.full_name, p.phone, p.phone2,
         (COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) +
          COALESCE((SELECT SUM(xr.final_amount) FROM xray_requests xr WHERE xr.patient_id = p.id AND xr.status = 'completed' AND xr.payment_status = 'paid'), 0)) as total_paid,
         COALESCE((SELECT SUM(pf.discount_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_discount,
-        (SELECT MAX(pay.payment_date) FROM payments pay
-         INNER JOIN cases c ON pay.case_id = c.id
-         INNER JOIN patient_folders pf_pay ON c.folder_id = pf_pay.id
-         WHERE pf_pay.patient_id = p.id AND pay.status = 'approved') as last_payment_date,
         (SELECT COUNT(*) FROM installment_plans ip
          INNER JOIN cases c ON ip.case_id = c.id
          INNER JOIN patient_folders pf2 ON c.folder_id = pf2.id
@@ -131,6 +128,7 @@ $sql = "SELECT p.id, p.patient_code, p.full_name, p.phone, p.phone2,
 
 $debtors = $db->fetchAll($sql, $debtorParams);
 $debtors = is_array($debtors) ? $debtors : [];
+$lastPayments = (new DebtCollection())->lastPayments(array_column($debtors, 'id'));
 
 // Headline totals are always derived from the already-fetched (and, for a
 // doctor, already-scoped) debtor list — not a separate clinic-wide query —
@@ -1057,9 +1055,10 @@ require_once __DIR__ . '/includes/header.php';
                         </td>
                         <td>
                             <div class="last-payment">
-                                <?php if ($debtor['last_payment_date']): ?>
+                                <?php [$lastPay, $lastPayHint] = DebtCollection::lastPaymentText($lastPayments[(int)$debtor['id']]); ?>
+                                <?php if ($lastPay !== ''): ?>
                                     <i class="fas fa-calendar"></i>
-                                    <?= date('Y/m/d', strtotime($debtor['last_payment_date'])) ?>
+                                    <span title="<?= htmlspecialchars($lastPayHint) ?>"><?= $lastPay ?></span>
                                 <?php else: ?>
                                     <span style="color: #999;">-</span>
                                 <?php endif; ?>

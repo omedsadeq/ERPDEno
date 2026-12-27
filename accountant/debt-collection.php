@@ -33,7 +33,7 @@ $debtCollection = new DebtCollection();
 $search = trim($_GET['search'] ?? '');
 $callFilter = $_GET['call_filter'] ?? '';
 $sortBy = $_GET['sort'] ?? 'total_debt';
-$sortDir = $_GET['dir'] ?? ($sortBy === 'next_installment_due_date' ? 'ASC' : 'DESC');
+$sortDir = $_GET['dir'] ?? (in_array($sortBy, ['next_installment_due_date', 'work_date'], true) ? 'ASC' : 'DESC');
 $debtTypeFilter = $_GET['debt_type'] ?? '';
 $installmentDueFilter = $_GET['installment_due'] ?? '';
 $installmentDate = $_GET['installment_date'] ?? '';
@@ -86,7 +86,20 @@ $buildDueUrl = function($filter) {
 
 // Get data — a doctor sees ONLY their own patients; admin/accountant see all.
 $dcDoctorId = ($auth->isRestrictedDoctor()) ? (int)$currentUser['id'] : null;
-$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId);
+// «دکتۆر»: whose work the debt is for. Not offered to a doctor who sees only their own.
+$doctorOptions = $dcDoctorId === null
+    ? array_column(Database::getInstance()->fetchAll("SELECT id, full_name FROM users WHERE role = 'doctor' ORDER BY is_active DESC, full_name"), 'full_name', 'id')
+    : [];
+$doctorFilter = (int)($_GET['doctor'] ?? 0);
+if (!isset($doctorOptions[$doctorFilter])) {
+    $doctorFilter = 0;
+}
+// The page's own shortcuts start a fresh list, but keep the chosen doctor.
+$dcUrl = function (array $query = []) use ($doctorFilter) {
+    $query = http_build_query($query + ($doctorFilter ? ['doctor' => $doctorFilter] : []));
+    return APP_URL . '/accountant/debt-collection.php' . ($query !== '' ? '?' . htmlspecialchars($query) : '');
+};
+$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter);
 $callStatusLabels = DebtCollection::getCallStatusLabels();
 $callStatusColors = DebtCollection::getCallStatusColors();
 
@@ -144,7 +157,7 @@ $waNumber = function ($phone) {
 ?>
 
 <style>
-.dc-container { max-width: 1500px; margin: 0 auto; }
+.dc-container { max-width: 1720px; margin: 0 auto; }
 
 /* Toolbar */
 .dc-toolbar {
@@ -220,20 +233,23 @@ $waNumber = function ($phone) {
 .dc-table tbody tr.row-promised:hover td:last-child { background: #e8f4ff; }
 
 /* Hide secondary columns as the screen narrows (actions stay) */
-@media (max-width: 1350px) {
-    .dc-table th:nth-child(9), .dc-table td:nth-child(9),   /* دوایین پارەدان */
-    .dc-table th:nth-child(11), .dc-table td:nth-child(11)  /* دوایین تێبینی */
-    { display: none; }
+@media (max-width: 1950px) {
+    .dc-table th { white-space: normal; }
+    .dc-table .dc-actions { flex-wrap: wrap; width: 124px; }
+}
+@media (max-width: 1600px) {
+    .dc-table .cell-note, .dc-table .cell-type { display: none; }
+}
+@media (max-width: 1450px) {
+    .dc-table th, .dc-table td { padding-left: 5px; padding-right: 5px; }
+    .dc-table .dc-sub { white-space: normal; max-width: 78px; }
+    .dc-table .dc-doctors { min-width: 90px; }
 }
 @media (max-width: 1050px) {
-    .dc-table th:nth-child(5), .dc-table td:nth-child(5),   /* کۆی گشتی */
-    .dc-table th:nth-child(6), .dc-table td:nth-child(6)    /* دراوە */
-    { display: none; }
+    .dc-table .cell-total, .dc-table .cell-paid, .dc-table .cell-last-pay { display: none; }
 }
 @media (max-width: 850px) {
-    .dc-table th:nth-child(1), .dc-table td:nth-child(1),   /* # */
-    .dc-table th:nth-child(8), .dc-table td:nth-child(8)    /* جۆری قەرز */
-    { display: none; }
+    .dc-table .cell-no { display: none; }
 }
 
 /* Row color coding */
@@ -386,6 +402,13 @@ $waNumber = function ($phone) {
 .debt-type-badge.installment { background: #e8f3ff; color: var(--win-accent-dark, #005a9e); }
 .debt-type-badge.normal { background: #fff4e5; color: #9a4d00; }
 .debt-type-badge.mixed { background: #f3e8ff; color: #6d28d9; }
+/* Whose work the debt is, and which day it was done */
+.dc-doctors { display: flex; flex-direction: column; gap: 4px; min-width: 105px; max-width: 150px; }
+.dc-doctor { font-weight: 600; color: #1a1a2e; line-height: 1.5; }
+.dc-doctor small, .dc-sub { display: block; font-size: 11px; font-weight: 400; color: #666; line-height: 1.6; white-space: nowrap; }
+.dc-workday { font-weight: 600; color: #1a1a2e; white-space: nowrap; }
+.dc-lastpay { font-size: 12px; color: #555; white-space: nowrap; }
+.dc-dash { font-size: 12px; color: #ccc; }
 .debt-breakdown { font-size: 11px; color: #666; line-height: 1.7; }
 .debt-breakdown span { display: block; white-space: nowrap; }
 
@@ -502,7 +525,7 @@ $waNumber = function ($phone) {
             <i class="fas fa-play"></i> دەستپێکردنی کار
         </button>
         <?php if ($queueMode): ?>
-        <a class="queue-chip active" href="<?= APP_URL ?>/accountant/debt-collection.php">
+        <a class="queue-chip active" href="<?= $dcUrl() ?>">
             <i class="fas fa-times"></i> دەرچوون لە لیستی ئەمڕۆ
         </a>
         <div class="queue-progress">
@@ -512,12 +535,13 @@ $waNumber = function ($phone) {
             <span><?= $queueRemaining ?> ماوە</span>
         </div>
         <?php else: ?>
-        <a class="queue-chip" href="<?= APP_URL ?>/accountant/debt-collection.php?queue=today">
+        <a class="queue-chip" href="<?= $dcUrl(['queue' => 'today']) ?>"
+           title="لە <?= count($debtors) ?> قەرزدار، <?= $queueSize ?> دەبێت ئەمڕۆ پەیوەندییان پێوە بکرێت. ئەوانی تر یان بەڵێنی پارەدانیان داوە، یان پێشتر پەیوەندییان پێوە کراوە، یان لە لیستی پەیوەندی لابراون.">
             <i class="fas fa-phone-volume"></i> لیستی ئەمڕۆ (<?= $queueSize ?>)
         </a>
         <?php endif; ?>
         <a class="due-chip <?= $promisedMode ? 'active' : '' ?>" style="border-color:#3498db;color:#1565c0;"
-           href="<?= APP_URL ?>/accountant/debt-collection.php<?= $promisedMode ? '' : '?promised=1' ?>">
+           href="<?= $dcUrl($promisedMode ? [] : ['promised' => 1]) ?>">
             <i class="fas fa-handshake"></i> بەڵێنەکان (<?= count($activePromiseIds) ?>)
         </a>
         <a class="due-chip" href="<?= APP_URL ?>/accountant/call-reports.php">
@@ -550,7 +574,7 @@ $waNumber = function ($phone) {
         </a>
         <?php endforeach; ?>
         <?php if ($callFilter !== 'follow_up_today'): ?>
-        <a class="due-chip" href="<?= APP_URL ?>/accountant/debt-collection.php?call_filter=follow_up_today" style="border-color:#e74c3c;color:#c0392b;">
+        <a class="due-chip" href="<?= $dcUrl(['call_filter' => 'follow_up_today']) ?>" style="border-color:#e74c3c;color:#c0392b;">
             <i class="fas fa-filter"></i> تەنها ئەمانە پیشان بدە
         </a>
         <?php endif; ?>
@@ -562,6 +586,14 @@ $waNumber = function ($phone) {
             <input type="text" name="search" placeholder="گەڕان بە ناو، ژمارە، کۆد..." value="<?= htmlspecialchars($search) ?>">
             <i class="fas fa-search"></i>
         </div>
+        <?php if ($doctorOptions): ?>
+        <select name="doctor" onchange="this.form.submit()" aria-label="دکتۆر" title="قەرزی ئیشی کام دکتۆر">
+            <option value="">هەموو دکتۆرەکان</option>
+            <?php foreach ($doctorOptions as $docId => $docName): ?>
+            <option value="<?= (int)$docId ?>" <?= $doctorFilter === (int)$docId ? 'selected' : '' ?>><?= htmlspecialchars($docName) ?></option>
+            <?php endforeach; ?>
+        </select>
+        <?php endif; ?>
         <select name="due_filter" id="dueFilterSelect" onchange="toggleDueInputs()">
             <option value="" <?= $dueFilter === '' ? 'selected' : '' ?>>هەموو پارەدانە کاتدیاریکراوەکان</option>
             <option value="today" <?= $dueFilter === 'today' ? 'selected' : '' ?>>ئەمڕۆ</option>
@@ -598,6 +630,7 @@ $waNumber = function ($phone) {
             <option value="total_debt" <?= $sortBy === 'total_debt' ? 'selected' : '' ?>>ڕیزکردن: قەرز</option>
             <option value="patient_name" <?= $sortBy === 'patient_name' ? 'selected' : '' ?>>ڕیزکردن: ناو</option>
             <option value="last_call_date" <?= $sortBy === 'last_call_date' ? 'selected' : '' ?>>ڕیزکردن: دوایین پەیوەندی</option>
+            <option value="work_date" <?= $sortBy === 'work_date' ? 'selected' : '' ?>>ڕیزکردن: کۆنترین ئیش</option>
             <option value="next_due_date" <?= $sortBy === 'next_due_date' ? 'selected' : '' ?>>ڕیزکردن: بەرواری پارەدان</option>
             <option value="next_installment_due_date" <?= $sortBy === 'next_installment_due_date' ? 'selected' : '' ?>>ڕیزکردن: کاتی قیست</option>
         </select>
@@ -609,7 +642,10 @@ $waNumber = function ($phone) {
     </form>
 
     <!-- Table -->
-    <div class="dc-count"><?= count($debtors) ?> نەخۆش</div>
+    <?php $showCredit = ($isAdmin || $isAccountant) && array_filter($debtors, fn($d) => (float)$d['credit_balance'] > 0.009); ?>
+    <div class="dc-count"><?= count($debtors) ?> نەخۆش<?php if ($doctorFilter): ?>
+        · قەرزی ئیشی <?= htmlspecialchars($doctorOptions[$doctorFilter]) ?>: <strong><?= number_format(array_sum(array_map(fn($d) => $d['doctors'][$doctorFilter]['debt'], $debtors))) ?></strong>
+    <?php endif; ?></div>
     <div class="dc-card">
         <?php if (empty($debtors)): ?>
         <div class="dc-empty">
@@ -620,18 +656,20 @@ $waNumber = function ($phone) {
         <table class="dc-table">
             <thead>
                 <tr>
-                    <th>#</th>
+                    <th class="cell-no">#</th>
                     <th>نەخۆش</th>
+                    <th>دکتۆر</th>
+                    <th>بەرواری ئیش</th>
                     <th>کاتی پارەدان</th>
                     <th>ژمارەی مۆبایل</th>
-                    <th>کۆی گشتی</th>
-                    <th>دراوە</th>
+                    <th class="cell-total">کۆی گشتی</th>
+                    <th class="cell-paid">دراوە</th>
                     <th>ماوەی قەرز</th>
-                    <th>جۆری قەرز</th>
-                    <th>دوایین پارەدان</th>
+                    <th class="cell-type">جۆری قەرز</th>
+                    <th class="cell-last-pay">دوایین پارەدان</th>
                     <th>دۆخی پەیوەندی</th>
-                    <th>دوایین تێبینی</th>
-                    <?php if ($isAdmin || $isAccountant): ?><th>باڵانسی متمانە</th><?php endif; ?>
+                    <th class="cell-note">دوایین تێبینی</th>
+                    <?php if ($showCredit): ?><th>باڵانسی متمانە</th><?php endif; ?>
                     <th>کردارەکان</th>
                 </tr>
             </thead>
@@ -745,7 +783,7 @@ $waNumber = function ($phone) {
                         . ' دینار. تکایە بۆ پارەدان سەردانمان بکە یان پەیوەندیمان پێوە بکە. سوپاس.';
                 ?>
                 <tr class="<?= $rowClass ?>" id="row-<?= $debtor['patient_id'] ?>">
-                    <td><?= $i + 1 ?></td>
+                    <td class="cell-no"><?= $i + 1 ?></td>
                     <td>
                         <div class="patient-info">
                             <span class="patient-name">
@@ -769,6 +807,31 @@ $waNumber = function ($phone) {
                             </span>
                             <span class="patient-code"><?= htmlspecialchars($debtor['patient_code']) ?></span>
                         </div>
+                    </td>
+                    <td>
+                        <?php // Each doctor's part only where there is more than one, and never to a doctor who sees only their own.
+                        $showParts = $dcDoctorId === null && count($debtor['doctors']) > 1; ?>
+                        <div class="dc-doctors">
+                            <?php foreach ($debtor['doctors'] as $doc): ?>
+                            <span class="dc-doctor"><?= htmlspecialchars($doc['name']) ?><?php if ($showParts): ?><small><?= number_format($doc['debt']) ?></small><?php endif; ?></span>
+                            <?php endforeach; ?>
+                        </div>
+                    </td>
+                    <td>
+                        <?php if ($debtor['work_date']):
+                            $works = $debtor['works'];
+                            $worksTitle = implode("\n", array_map(fn($w) => date('Y/m/d', strtotime($w['date'])) . ' · ' . $w['no'] . ' · ' . $w['doctor']
+                                . ($dcDoctorId === null ? ' · ' . number_format($w['debt']) : ''), $works)); ?>
+                        <div title="<?= htmlspecialchars($worksTitle) ?>">
+                            <span class="dc-workday"><?= date('Y/m/d', strtotime($debtor['work_date'])) ?></span>
+                            <span class="dc-sub"><?= DebtCollection::ageText($debtor['work_date']) ?><?= $works[0]['old'] ? ' · کەیسی کۆن' : '' ?></span>
+                            <?php if (count($works) > 1): ?>
+                            <span class="dc-sub">+<?= count($works) - 1 ?> وەسڵی تر</span>
+                            <?php endif; ?>
+                        </div>
+                        <?php else: ?>
+                            <span class="dc-dash">—</span>
+                        <?php endif; ?>
                     </td>
                     <td>
                         <?php if ($nextDueDate): ?>
@@ -803,10 +866,18 @@ $waNumber = function ($phone) {
                         </a>
                         <?php endif; ?>
                     </td>
-                    <td><span class="amount-total"><?= number_format($debtor['total_amount']) ?></span></td>
-                    <td><span class="amount-paid"><?= number_format($debtor['total_paid']) ?></span></td>
+                    <td class="cell-total">
+                        <span class="amount-total"><?= number_format($debtor['total_amount']) ?></span>
+                        <?php if ($debtor['discount'] > 0.009): ?>
+                        <span class="dc-sub">داشکاندن: <?= number_format($debtor['discount']) ?></span>
+                        <?php endif; ?>
+                        <?php if ($debtor['unapproved'] > 0.009): ?>
+                        <span class="dc-sub" title="وەسڵێک کە هێشتا ژمێریاری پەسەندی نەکردووە؛ لە ماوەی قەرزدا نییە">پەسەندنەکراو: <?= number_format($debtor['unapproved']) ?></span>
+                        <?php endif; ?>
+                    </td>
+                    <td class="cell-paid"><span class="amount-paid"><?= number_format($debtor['total_paid']) ?></span></td>
                     <td><span class="amount-debt"><?= number_format($debtor['total_debt']) ?></span></td>
-                    <td>
+                    <td class="cell-type">
                         <div class="debt-type-cell">
                             <span class="debt-type-badge <?= $debtTypeClass ?>">
                                 <i class="fas <?= $debtTypeIcon ?>"></i> <?= $debtTypeLabel ?>
@@ -824,11 +895,12 @@ $waNumber = function ($phone) {
                             </div>
                         </div>
                     </td>
-                    <td>
-                        <?php if ($debtor['last_payment_date']): ?>
-                            <span style="font-size:12px;color:#666;"><?= date('Y/m/d', strtotime($debtor['last_payment_date'])) ?></span>
+                    <td class="cell-last-pay">
+                        <?php [$lastPay, $lastPayHint] = DebtCollection::lastPaymentText($debtor); ?>
+                        <?php if ($lastPay !== ''): ?>
+                            <span class="dc-lastpay" title="<?= htmlspecialchars($lastPayHint) ?>"><?= $lastPay ?></span>
                         <?php else: ?>
-                            <span style="font-size:12px;color:#ccc;">—</span>
+                            <span class="dc-dash">—</span>
                         <?php endif; ?>
                     </td>
                     <td class="cell-last-call">
@@ -852,7 +924,7 @@ $waNumber = function ($phone) {
                             <span style="color:#ccc;">—</span>
                         <?php endif; ?>
                     </td>
-                    <?php if ($isAdmin || $isAccountant): ?>
+                    <?php if ($showCredit): ?>
                     <td>
                         <?php $creditBalance = (float) ($debtor['credit_balance'] ?? 0); ?>
                         <?php if ($creditBalance > 0.009): ?>

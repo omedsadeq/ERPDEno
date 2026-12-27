@@ -24,7 +24,7 @@ $debtCollection = new DebtCollection();
 $search = trim($_GET['search'] ?? '');
 $callFilter = $_GET['call_filter'] ?? '';
 $sortBy = $_GET['sort'] ?? 'total_debt';
-$sortDir = $_GET['dir'] ?? 'DESC';
+$sortDir = $_GET['dir'] ?? ($sortBy === 'work_date' ? 'ASC' : 'DESC');
 $debtTypeFilter = $_GET['debt_type'] ?? '';
 $installmentDueFilter = $_GET['installment_due'] ?? '';
 $installmentDate = $_GET['installment_date'] ?? '';
@@ -61,8 +61,31 @@ if ($dueFilter === 'today') {
     }
 }
 
-$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo);
-$stats = $debtCollection->getStatistics();
+// As on the page: a doctor prints ONLY their own patients, everyone else may pick one doctor.
+$dcDoctorId = $auth->isRestrictedDoctor() ? (int)$currentUser['id'] : null;
+$doctorFilter = $dcDoctorId === null ? (int)($_GET['doctor'] ?? 0) : 0;
+$doctorName = $doctorFilter > 0
+    ? (Database::getInstance()->fetch("SELECT full_name FROM users WHERE id = ? AND role = 'doctor'", [$doctorFilter])['full_name'] ?? null)
+    : null;
+if ($doctorName === null) {
+    $doctorFilter = 0;
+}
+$debtors = $debtCollection->getDebtors($search, $callFilter, $sortBy, $sortDir, $debtTypeFilter, $installmentDueFilter, $installmentDate, $selectedDueFrom, $selectedDueTo, $dcDoctorId, $doctorFilter);
+if ($dcDoctorId !== null || $doctorFilter) {
+    // One doctor's list: the figures on top are that list's, not the whole clinic's.
+    $stats = [
+        'total_debtors' => count($debtors),
+        'total_debt' => array_sum(array_column($debtors, 'total_debt')),
+        'called_today' => count(array_filter($debtors, fn($d) => substr((string)$d['last_call_date'], 0, 10) === date('Y-m-d'))),
+        'never_called' => count(array_filter($debtors, fn($d) => (int)$d['total_calls'] === 0)),
+    ];
+} else {
+    $stats = $debtCollection->getStatistics();
+}
+$doctorLine = $doctorFilter
+    ? '<div class="report-meta">دکتۆر: <strong>' . htmlspecialchars($doctorName) . '</strong> &nbsp;|&nbsp; قەرزی ئیشی ئەم دکتۆرە: <strong>'
+        . number_format(array_sum(array_map(fn($d) => $d['doctors'][$doctorFilter]['debt'], $debtors))) . '</strong></div>'
+    : '';
 $callStatusLabels = DebtCollection::getCallStatusLabels();
 
 $reportDate = date('Y/m/d');
@@ -93,6 +116,7 @@ $html = '
 <div class="report-meta">
     بەروار: ' . $reportDate . ' &nbsp;|&nbsp; کات: ' . $reportTime . ' &nbsp;|&nbsp; ئامادەکار: ' . htmlspecialchars($currentUser['full_name']) . '
 </div>
+' . $doctorLine . '
 
 <table style="width:80%;margin:0 auto 15px;border:none;">
     <tr>
@@ -122,16 +146,18 @@ if (empty($debtors)) {
     <table>
         <thead>
             <tr>
-                <th>#</th>
-                <th>نەخۆش</th>
-                <th>بەرواری پارەدان</th>
-                <th>ژمارەی مۆبایل</th>
-                <th>کۆی گشتی</th>
-                <th>دراوە</th>
-                <th>ماوەی قەرز</th>
-                <th>دوایین پارەدان</th>
-                <th>دۆخی پەیوەندی</th>
-                <th>تێبینی</th>
+                <th style="width:3%;">#</th>
+                <th style="width:13%;">نەخۆش</th>
+                <th style="width:12%;">دکتۆر</th>
+                <th style="width:9%;">بەرواری ئیش</th>
+                <th style="width:8%;">بەرواری پارەدان</th>
+                <th style="width:9%;">ژمارەی مۆبایل</th>
+                <th style="width:10%;">کۆی گشتی</th>
+                <th style="width:7%;">دراوە</th>
+                <th style="width:8%;">ماوەی قەرز</th>
+                <th style="width:8%;">دوایین پارەدان</th>
+                <th style="width:7%;">دۆخی پەیوەندی</th>
+                <th style="width:6%;">تێبینی</th>
             </tr>
         </thead>
         <tbody>';
@@ -155,7 +181,22 @@ if (empty($debtors)) {
             $callStatusLabel = 'پەیوەندی نەکراوە';
         }
 
-        $lastPayment = $debtor['last_payment_date'] ? date('Y/m/d', strtotime($debtor['last_payment_date'])) : '—';
+        $lastPayment = DebtCollection::lastPaymentText($debtor)[0] ?: '—';
+        $showParts = $dcDoctorId === null && count($debtor['doctors']) > 1;
+        $doctorCell = implode('<br>', array_map(fn($d) => htmlspecialchars($d['name'])
+            . ($showParts ? '<br><span style="font-size:9px;color:#666;">' . number_format($d['debt']) . '</span>' : ''), $debtor['doctors']));
+        $workCell = '—';
+        if ($debtor['work_date']) {
+            $moreWorks = count($debtor['works']) - 1;
+            $workCell = date('Y/m/d', strtotime($debtor['work_date'])) . '<br><span style="font-size:9px;color:#666;">'
+                . DebtCollection::ageText($debtor['work_date']) . ($debtor['works'][0]['old'] ? ' · کەیسی کۆن' : '')
+                . ($moreWorks > 0 ? '<br>+' . $moreWorks . ' وەسڵی تر' : '') . '</span>';
+        }
+        $totalNote = $debtor['discount'] > 0.009
+            ? '<br><span style="font-size:9px;color:#666;">داشکاندن: ' . number_format($debtor['discount']) . '</span>' : '';
+        if ($debtor['unapproved'] > 0.009) {
+            $totalNote .= '<br><span style="font-size:9px;color:#666;">پەسەندنەکراو: ' . number_format($debtor['unapproved']) . '</span>';
+        }
         $note = $debtor['last_call_note'] ? mb_substr($debtor['last_call_note'], 0, 40) . (mb_strlen($debtor['last_call_note']) > 40 ? '...' : '') : '—';
         $normalDueDate = $debtor['next_normal_due_date'] ?? null;
         $nextInstallmentDate = $debtor['next_installment_due_date'] ?? null;
@@ -172,9 +213,11 @@ if (empty($debtors)) {
             <tr>
                 <td>' . ($i + 1) . '</td>
                 <td><strong>' . htmlspecialchars($debtor['patient_name']) . '</strong><br><span style="font-size:9px;color:#888;">' . htmlspecialchars($debtor['patient_code']) . '</span></td>
+                <td style="font-size:10px;">' . $doctorCell . '</td>
+                <td>' . $workCell . '</td>
                 <td>' . $dueLabel . '</td>
                 <td style="direction:ltr;text-align:right;">' . htmlspecialchars($debtor['phone'] ?? '') . '</td>
-                <td>' . number_format($debtor['total_amount']) . '</td>
+                <td>' . number_format($debtor['total_amount']) . $totalNote . '</td>
                 <td class="amount-green">' . number_format($debtor['total_paid']) . '</td>
                 <td class="amount-red">' . number_format($debtor['total_debt']) . '</td>
                 <td>' . $lastPayment . '</td>
@@ -185,7 +228,7 @@ if (empty($debtors)) {
 
     $html .= '
             <tr style="background:#f0f4f8;font-weight:bold;">
-                <td colspan="4" style="text-align:center;">کۆی گشتی</td>
+                <td colspan="6" style="text-align:center;">کۆی گشتی</td>
                 <td>' . number_format($totalAmountSum) . '</td>
                 <td class="amount-green">' . number_format($totalPaidSum) . '</td>
                 <td class="amount-red">' . number_format($totalDebtSum) . '</td>

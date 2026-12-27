@@ -33,8 +33,14 @@ class DebtCollection {
 
     /**
      * Get all patients with outstanding debt + their last call info
+     *
+     * $doctorId     whose patients the VIEWER may see (a restricted doctor: own only).
+     * $debtDoctorId the page's «دکتۆر» filter: only patients who still owe for
+     *               this doctor's work.
+     *
+     * Each row also carries debtDetails() and its last payment (lastPayments()).
      */
-    public function getDebtors($search = '', $callFilter = '', $sortBy = 'total_debt', $sortDir = 'DESC', $debtTypeFilter = '', $installmentDueFilter = '', $installmentDate = '', $dueDateFrom = '', $dueDateTo = '', $doctorId = null) {
+    public function getDebtors($search = '', $callFilter = '', $sortBy = 'total_debt', $sortDir = 'DESC', $debtTypeFilter = '', $installmentDueFilter = '', $installmentDate = '', $dueDateFrom = '', $dueDateTo = '', $doctorId = null, $debtDoctorId = 0) {
         $params = [];
 
         // Doctor scope: a doctor sees ONLY their own patients (a folder they own,
@@ -47,7 +53,7 @@ class DebtCollection {
             $params['doc_scope2'] = (int)$doctorId;
         }
 
-        $allowedSorts = ['total_debt', 'patient_name', 'last_call_date', 'remaining_balance', 'next_installment_due_date', 'next_due_date'];
+        $allowedSorts = ['total_debt', 'patient_name', 'last_call_date', 'remaining_balance', 'next_installment_due_date', 'next_due_date', 'work_date'];
         $sortBy = in_array($sortBy, $allowedSorts) ? $sortBy : 'total_debt';
         $sortDir = strtoupper($sortDir) === 'ASC' ? 'ASC' : 'DESC';
 
@@ -241,12 +247,6 @@ class DebtCollection {
                  AND (isch.amount - isch.paid_amount) > 0
                  AND isch.due_date > CURDATE()) as upcoming_installments,
 
-                -- Last payment date
-                (SELECT MAX(pay.payment_date) FROM payments pay
-                 INNER JOIN cases c ON pay.case_id = c.id
-                 INNER JOIN patient_folders pf_pay ON c.folder_id = pf_pay.id
-                 WHERE pf_pay.patient_id = p.id AND pay.status = 'approved') as last_payment_date,
-
                 -- Last call info
                 (SELECT cl.call_date FROM call_logs cl WHERE cl.patient_id = p.id ORDER BY cl.call_date DESC LIMIT 1) as last_call_date,
                 (SELECT cl.call_status FROM call_logs cl WHERE cl.patient_id = p.id ORDER BY cl.call_date DESC LIMIT 1) as last_call_status,
@@ -363,7 +363,228 @@ class DebtCollection {
         $orderCol = $sortMap[$sortBy] ?? 'total_debt';
         $sql .= " ORDER BY {$orderCol} {$sortDir}";
 
-        return $this->db->fetchAll($sql, $params);
+        $rows = $this->db->fetchAll($sql, $params);
+        $ids = array_column($rows, 'patient_id');
+        $details = $this->debtDetails($ids);
+        $payments = $this->lastPayments($ids);
+        foreach ($rows as &$row) {
+            $row += $details[(int)$row['patient_id']] + $payments[(int)$row['patient_id']];
+        }
+        unset($row);
+
+        $debtDoctorId = (int)$debtDoctorId;
+        if ($debtDoctorId > 0) {
+            $rows = array_values(array_filter($rows, fn($r) => isset($r['doctors'][$debtDoctorId])));
+        }
+        if ($sortBy === 'work_date') {
+            $sign = $sortDir === 'ASC' ? 1 : -1;
+            usort($rows, fn($a, $b) => $sign * strcmp((string)$a['work_date'], (string)$b['work_date']));
+        }
+
+        return $rows;
+    }
+
+    /**
+     * What each patient's debt is made of: whose work it is and which day it was
+     * done. Only receipts (and X-rays) with something still owed count, by the
+     * same per-receipt balance v_case_financial_summary adds up, so a patient's
+     * parts sum to their debt before credit.
+     *
+     * patient id => [
+     *   'doctors'    => [doctor id => ['name', 'debt']], the largest debt first
+     *                   (id 0: an X-ray no doctor of the clinic asked for)
+     *   'works'      => [['date', 'no', 'doctor', 'debt', 'old']], oldest first
+     *   'work_date'  => the oldest of those days, or null
+     *   'discount'   => taken off approved receipts   ┐ why کۆی گشتی − دراوە is
+     *   'unapproved' => on receipts not approved yet  ┘ more than ماوەی قەرز
+     * ]
+     */
+    public function debtDetails(array $patientIds): array {
+        $ids = array_values(array_unique(array_map('intval', $patientIds)));
+        $out = array_fill_keys($ids, ['doctors' => [], 'works' => [], 'work_date' => null, 'discount' => 0.0, 'unapproved' => 0.0]);
+        if (!$ids) return $out;
+        $in = implode(',', $ids);
+
+        $add = function (int $pid, int $doctorId, string $doctor, string $date, string $no, float $debt, bool $old) use (&$out) {
+            $out[$pid]['doctors'][$doctorId]['name'] = $doctor;
+            $out[$pid]['doctors'][$doctorId]['debt'] = ($out[$pid]['doctors'][$doctorId]['debt'] ?? 0) + $debt;
+            $out[$pid]['works'][] = ['date' => $date, 'no' => $no, 'doctor' => $doctor, 'debt' => $debt, 'old' => $old];
+        };
+
+        $invoices = $this->db->fetchAll(
+            "SELECT pf.patient_id, ci.case_id, ci.invoice_no, ci.work_date, DATE(ci.created_at) AS entered_on,
+                    ci.accounting_status, ci.total_amount, ci.discount_amount,
+                    c.is_historical, c.historical_date,
+                    COALESCE(iu.id, fu.id, 0) AS doctor_id, COALESCE(iu.full_name, fu.full_name, '') AS doctor_name,
+                    GREATEST(0, GREATEST(0, ci.total_amount - ci.discount_amount)
+                        - GREATEST(0, COALESCE(ci.draft_received_amount, 0))
+                        - GREATEST(0, COALESCE(ci.prior_paid_amount, 0))
+                        - GREATEST(0, COALESCE(ci.advance_paid_amount, 0))
+                        - COALESCE(ap.paid, 0)) AS balance
+             FROM case_invoices ci
+             INNER JOIN cases c ON c.id = ci.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             LEFT JOIN users iu ON iu.id = ci.doctor_id AND iu.role = 'doctor'
+             LEFT JOIN users fu ON fu.id = pf.doctor_id
+             LEFT JOIN (SELECT pa.invoice_id, SUM(pa.allocated_amount) AS paid
+                        FROM payment_allocations pa
+                        INNER JOIN payments py ON py.id = pa.payment_id AND py.status = 'approved'
+                        GROUP BY pa.invoice_id) ap ON ap.invoice_id = ci.id
+             WHERE pf.patient_id IN ($in) AND ci.accounting_status <> 'cancelled'
+             ORDER BY ci.case_id, ci.invoice_seq"
+        );
+        $seenCase = [];
+        foreach ($invoices as $inv) {
+            $pid = (int)$inv['patient_id'];
+            $first = !isset($seenCase[$inv['case_id']]);
+            $seenCase[$inv['case_id']] = true;
+            if ($inv['accounting_status'] !== 'approved') {
+                $out[$pid]['unapproved'] += (float)$inv['total_amount'];
+                continue;
+            }
+            $out[$pid]['discount'] += (float)$inv['discount_amount'];
+            if ((float)$inv['balance'] <= 0.009) continue;
+
+            // کەیسی کۆن: its first receipt is dated the day it was typed in here;
+            // the work itself is from the case's own old date.
+            $date = self::saneDate($inv['work_date']) ?? $inv['entered_on'];
+            $oldDay = $first && !empty($inv['is_historical']) ? self::saneDate($inv['historical_date']) : null;
+            $isOld = $oldDay !== null && $oldDay < $date;
+            $add($pid, (int)$inv['doctor_id'], (string)$inv['doctor_name'], $isOld ? $oldDay : $date,
+                (string)$inv['invoice_no'], (float)$inv['balance'], $isOld);
+        }
+
+        $xrays = $this->db->fetchAll(
+            "SELECT xr.patient_id, xr.request_number, DATE(xr.created_at) AS day,
+                    COALESCE(u.id, 0) AS doctor_id, COALESCE(u.full_name, 'ئێکسڕەی') AS doctor_name,
+                    " . XrayManager::remainingAmountSql('xr', 'pxd') . " AS balance
+             FROM xray_requests xr " . XrayManager::remainingAmountJoinSql('xr', 'pxd') . "
+             LEFT JOIN users u ON u.id = xr.requested_by AND u.role = 'doctor'
+             WHERE xr.patient_id IN ($in) AND xr.status = 'completed'
+               AND xr.payment_status IN (" . XrayManager::debtStatusSqlList() . ")"
+        );
+        foreach ($xrays as $x) {
+            if ((float)$x['balance'] <= 0.009) continue;
+            $add((int)$x['patient_id'], (int)$x['doctor_id'], (string)$x['doctor_name'], (string)$x['day'],
+                (string)$x['request_number'], (float)$x['balance'], false);
+        }
+
+        foreach ($out as &$d) {
+            uasort($d['doctors'], fn($a, $b) => $b['debt'] <=> $a['debt']);
+            usort($d['works'], fn($a, $b) => strcmp($a['date'], $b['date']));
+            $d['work_date'] = $d['works'][0]['date'] ?? null;
+        }
+        unset($d);
+        return $out;
+    }
+
+    /** A real day, or null: some dates were typed with a broken year (0006, 0202). */
+    private static function saneDate($date): ?string {
+        $date = substr((string)$date, 0, 10);
+        return $date >= '2000-01-01' ? $date : null;
+    }
+
+    /**
+     * When each patient last paid. Money reaches a debt by more ways than the
+     * payments table, and each has its own day, as the cash reports date it:
+     * chair cash written on the receipt (its work_date), a receipt from the
+     * counter, an instalment, ئامانەت put on a receipt (the day it was taken) and
+     * a payment of an X-ray debt.
+     *
+     * patient id => [
+     *   'last_payment_date'  => the latest of those, or null
+     *   'last_payment_xray'  => the last X-ray paid for in cash. Apart, because a
+     *                           fee is not a payment of the debt: it keeps no promise.
+     *   'last_payment_prior' => paid before this system (دراوی پێشوو), day unknown
+     * ]
+     */
+    public function lastPayments(array $patientIds): array {
+        $ids = array_values(array_unique(array_map('intval', $patientIds)));
+        $out = array_fill_keys($ids, ['last_payment_date' => null, 'last_payment_xray' => null, 'last_payment_prior' => false]);
+        if (!$ids) return $out;
+        $in = implode(',', $ids);
+
+        $sources = [
+            "SELECT pf.patient_id, MAX(IF(ci.work_date >= '2000-01-01', ci.work_date, DATE(ci.created_at))) AS day
+             FROM case_invoices ci
+             INNER JOIN cases c ON c.id = ci.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             WHERE pf.patient_id IN ($in) AND ci.accounting_status = 'approved' AND ci.draft_received_amount > 0
+             GROUP BY pf.patient_id",
+            "SELECT pf.patient_id, MAX(pay.payment_date) AS day
+             FROM payments pay
+             INNER JOIN cases c ON c.id = pay.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             WHERE pf.patient_id IN ($in) AND pay.status = 'approved'
+             GROUP BY pf.patient_id",
+            "SELECT pf.patient_id, MAX(ip.paid_at) AS day
+             FROM installment_payments ip
+             INNER JOIN installment_plans pl ON pl.id = ip.plan_id
+             INNER JOIN cases c ON c.id = pl.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             WHERE pf.patient_id IN ($in) AND ip.payment_id IS NULL
+             GROUP BY pf.patient_id",
+            "SELECT al.patient_id, MAX(a.received_at) AS day
+             FROM patient_advance_allocations al
+             INNER JOIN patient_advances a ON a.id = al.advance_id
+             WHERE al.patient_id IN ($in) AND al.reversed_at IS NULL
+             GROUP BY al.patient_id",
+            "SELECT d.patient_id, MAX(xp.created_at) AS day
+             FROM xray_debt_payments xp
+             INNER JOIN patient_xray_debts d ON d.id = xp.debt_id
+             WHERE d.patient_id IN ($in)
+             GROUP BY d.patient_id",
+        ];
+        foreach ($sources as $sql) {
+            foreach ($this->db->fetchAll($sql) as $r) {
+                $at = &$out[(int)$r['patient_id']]['last_payment_date'];
+                if ($r['day'] !== null && ($at === null || $r['day'] > $at)) $at = $r['day'];
+                unset($at);
+            }
+        }
+
+        foreach ($this->db->fetchAll(
+            "SELECT patient_id, MAX(COALESCE(paid_at, created_at)) AS day FROM xray_requests
+             WHERE patient_id IN ($in) AND status = 'completed' AND payment_status = 'paid' AND final_amount > 0
+             GROUP BY patient_id"
+        ) as $r) {
+            $out[(int)$r['patient_id']]['last_payment_xray'] = $r['day'];
+        }
+        foreach ($this->db->fetchAll(
+            "SELECT DISTINCT pf.patient_id FROM case_invoices ci
+             INNER JOIN cases c ON c.id = ci.case_id
+             INNER JOIN patient_folders pf ON pf.id = c.folder_id
+             WHERE pf.patient_id IN ($in) AND ci.accounting_status = 'approved' AND ci.prior_paid_amount > 0"
+        ) as $r) {
+            $out[(int)$r['patient_id']]['last_payment_prior'] = true;
+        }
+        return $out;
+    }
+
+    /**
+     * «دوایین پارەدان» as every debt list and its print write it.
+     * @return array [text, explanation]; the text is '' when nothing was ever paid
+     */
+    public static function lastPaymentText(array $row): array {
+        if (!empty($row['last_payment_date'])) {
+            return [date('Y/m/d', strtotime($row['last_payment_date'])), ''];
+        }
+        if (!empty($row['last_payment_prior'])) {
+            return ['پێش سیستەم', 'دراوی پێشوو: پێش ئەم سیستەمە دراوە و بەرواری ڕۆژەکەی تۆمار نەکراوە'];
+        }
+        if (!empty($row['last_payment_xray'])) {
+            return [date('Y/m/d', strtotime($row['last_payment_xray'])), 'پارەی ئێکسڕەی'];
+        }
+        return ['', ''];
+    }
+
+    /** How long ago a day was, in one short word: ئەمڕۆ، 12 ڕۆژ، 3 مانگ، 2 ساڵ. */
+    public static function ageText(string $date): string {
+        $days = (int)floor((strtotime(date('Y-m-d')) - strtotime($date)) / 86400 + 0.5);
+        if ($days <= 0) return 'ئەمڕۆ';
+        if ($days < 31) return $days . ' ڕۆژ';
+        if ($days < 365) return intdiv($days * 12, 365) . ' مانگ';
+        return intdiv($days, 365) . ' ساڵ';
     }
 
     /**

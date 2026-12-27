@@ -9,6 +9,7 @@ require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/Patient.php';
 require_once __DIR__ . '/../classes/XrayManager.php';
+require_once __DIR__ . '/../classes/DebtCollection.php';
 
 $auth = new Auth();
 if (!$auth->isLoggedIn()) {
@@ -51,10 +52,6 @@ $sql = "SELECT p.id, p.patient_code, p.full_name, p.phone, p.phone2,
         COALESCE((SELECT SUM(pf.total_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_amount,
         COALESCE((SELECT SUM(pf.paid_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_paid,
         COALESCE((SELECT SUM(pf.discount_amount) FROM patient_folders pf WHERE pf.patient_id = p.id), 0) as total_discount,
-        (SELECT MAX(pay.payment_date) FROM payments pay
-         INNER JOIN cases c ON pay.case_id = c.id
-         INNER JOIN patient_folders pf ON c.folder_id = pf.id
-         WHERE pf.patient_id = p.id AND pay.status = 'approved') as last_payment_date,
         (SELECT COUNT(*) FROM installment_plans ip
          INNER JOIN cases c ON ip.case_id = c.id
          INNER JOIN patient_folders pf2 ON c.folder_id = pf2.id
@@ -74,6 +71,7 @@ $sql = "SELECT p.id, p.patient_code, p.full_name, p.phone, p.phone2,
         ORDER BY total_debt DESC";
 
 $debtors = $db->fetchAll($sql);
+$lastPayments = (new DebtCollection())->lastPayments(array_column($debtors, 'id'));
 
 if ($exportType === 'excel') {
     // Export to CSV (Excel compatible)
@@ -104,7 +102,7 @@ if ($exportType === 'excel') {
         $hasInstallment = $debtor['has_installment_plan'] > 0;
         $status = $hasOverdue ? 'دواکەوتوو' : 'چالاک';
         $debtType = $hasInstallment ? 'قیستی مانگانە' : 'قەرزی ئاسایی';
-        $lastPayment = $debtor['last_payment_date'] ? date('Y/m/d', strtotime($debtor['last_payment_date'])) : '-';
+        $lastPayment = DebtCollection::lastPaymentText($lastPayments[(int)$debtor['id']])[0] ?: '-';
 
         fputcsv($output, [
             $debtor['patient_code'],
