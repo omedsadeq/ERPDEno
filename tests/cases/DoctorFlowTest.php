@@ -39,18 +39,26 @@ $row2 = $db->fetch('SELECT accounting_status, payment_intent FROM case_invoices 
 $t->assertSame('draft', $row2['accounting_status'], 'rejected intent leaves the invoice a draft');
 $t->assertSame(null, $row2['payment_intent'], 'rejected intent stores nothing');
 
-// Existing callers (no 5th arg / an empty array) keep working exactly as
-// before — no intent is stored.
+// Existing callers (no 5th arg / an empty array) keep working. The invoice
+// still gets an intent, the one its money says (CaseInvoice::deriveIntent):
+// 20,000 with nothing received is a debt.
 $inv3 = fx_invoice($case, $doc, 'draft', 'draft', 0);
 fx_treatment($case, 20000, $inv3);
 $res3 = $ci->send($case, $inv3, $doc);
 $t->assertTrue(!empty($res3['success']), 'send() with the default 5th-arg [] still works');
 $row3 = $db->fetch('SELECT payment_intent, accounting_status FROM case_invoices WHERE id = ?', [$inv3]);
-$t->assertSame(null, $row3['payment_intent'], 'no intent stored when the caller omits it');
+$t->assertSame('debt', $row3['payment_intent'], 'no intent given and money still owed: stored as debt');
 $t->assertSame('sent', $row3['accounting_status'], 'still sends normally');
 
+// 'cash' with the balance still owed is a contradiction, and is sent as debt.
+$invCashOwed = fx_invoice($case, $doc, 'draft', 'draft', 0);
+fx_treatment($case, 10000, $invCashOwed);
+$t->assertTrue(!empty($ci->send($case, $invCashOwed, $doc, '', ['payment_intent' => 'cash'])['success']), 'send with cash and a balance succeeds');
+$t->assertSame('debt', $db->fetch('SELECT payment_intent FROM case_invoices WHERE id = ?', [$invCashOwed])['payment_intent'],
+    'cash with money still owed is stored as debt');
+
 // Sending (whatever the intent) books nothing in the ledger — only an
-// accountant's approval does. The three invoices above are all 'sent', none
+// accountant's approval does. The invoices above are 'sent' at most, none
 // 'approved', so the case's approved total must still be zero.
 $summary = (new AccountingLedger())->getSummary($case);
 $t->assertEqualsMoney(0, $summary['approved'], 'sent-not-approved books nothing in the ledger summary');

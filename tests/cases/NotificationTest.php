@@ -129,15 +129,10 @@ foreach ($acctXrayRows as $row) {
 }
 
 // to_xray: free path — xray_department+admin, unchanged /xray/view.php link
-// (payment_type 'non_cash' not 'dont_cash': xray_requests.payment_type hits the
-// exact same fresh-DB migration-ordering bug as notifications.type — see
-// database/migrations/add_debt_to_xray_payment_type.sql vs
-// 2026_05_13_xray_request_workflow_tracking.sql — but that column is outside
-// Task 8's scope, so the test just avoids the value it mistruncates.)
 $xrayResult = $xm->createRequest([
     'patient_id' => $xrayPat, 'requested_by' => $xrayDoc,
     'xray_type' => 'panoramic', 'xray_reason' => 'pathology',
-    'request_status' => 'pending_xray', 'payment_type' => 'non_cash',
+    'request_status' => 'pending_xray', 'payment_type' => 'dont_cash',
 ]);
 $t->assertTrue(!empty($xrayResult['success']), 'xray request (xray-dept path) created');
 $deptRows = $db->fetchAll("SELECT * FROM notifications WHERE type = 'xray' AND user_id = ? ORDER BY id DESC LIMIT 1", [$xrayDeptUser]);

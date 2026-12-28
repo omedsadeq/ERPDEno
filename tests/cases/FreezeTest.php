@@ -26,6 +26,9 @@ $case = fx_case($fold);
 $ci = new CaseInvoice();
 $inv = fx_invoice($case, $doc, 'draft', 'draft', 0);
 fx_treatment($case, 75000, $inv);
+// All of it taken in the chair: 'cash' stays 'cash' only when nothing is left
+// to pay (CaseInvoice::deriveIntent; the other side is in DoctorFlowTest).
+$db->update('case_invoices', ['draft_received_amount' => 75000], 'id = ?', [$inv]);
 $res = $ci->send($case, $inv, $doc, '', [
     'payment_intent'  => 'cash',
     'promised_date'   => null,
