@@ -53,12 +53,13 @@ class DebtAlert {
         if (!$ids) return [];
         $out = [];
         foreach ((new DebtCollection())->getDebtors('', '', 'total_debt', 'DESC', '', '', '', '', '', $doctorId, 0, '', $ids) as $row) {
-            $out[(int)$row['patient_id']] = self::shape($row);
+            $out[(int)$row['patient_id']] = self::fromRow($row);
         }
         return $out;
     }
 
-    private static function shape(array $d): array
+    /** The same for one row of DebtCollection::getDebtors(). */
+    public static function fromRow(array $d): array
     {
         $today = date('Y-m-d');
         $day = fn($date) => date('Y/m/d', strtotime((string)$date));
@@ -79,15 +80,15 @@ class DebtAlert {
             $lines[] = ['icon' => 'fa-exclamation-circle', 'tone' => $waits ? 'agreed' : 'late', 'text' => $text];
         } else {
             foreach ([
-                ['next_installment_due_date', 'next_installment_amount', 'قیستی داهاتوو'],
-                ['next_normal_due_date', 'normal_due_amount', 'ڕۆژی دانەوەی دیاریکراو'],
-            ] as [$dateKey, $amountKey, $label]) {
+                ['next_installment_due_date', 'next_installment_amount', 'قیستی داهاتوو', 'قیستی ئەمڕۆ'],
+                ['next_normal_due_date', 'normal_due_amount', 'ڕۆژی دانەوەی دیاریکراو', 'ئەمڕۆ ڕۆژی دانەوەیەتی'],
+            ] as [$dateKey, $amountKey, $label, $todayLabel]) {
                 if (empty($d[$dateKey])) continue;
                 $isToday = substr($d[$dateKey], 0, 10) === $today;
                 $due = $due || $isToday;
                 $agreed = true;
                 $lines[] = ['icon' => 'fa-calendar-check', 'tone' => $isToday ? 'today' : 'agreed',
-                    'text' => $label . ': ' . number_format((float)$d[$amountKey]) . ' لە ' . ($isToday ? 'ئەمڕۆ' : $day($d[$dateKey]))];
+                    'text' => ($isToday ? $todayLabel : $label) . ': ' . number_format((float)$d[$amountKey]) . ($isToday ? '' : ' لە ' . $day($d[$dateKey]))];
             }
         }
         if (!empty($d['visit_promised']) && $d['next_visit'] === $today) {

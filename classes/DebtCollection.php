@@ -78,6 +78,7 @@ class DebtCollection {
                 COALESCE(pl.overdue_installments, 0) as overdue_installments,
                 COALESCE(pl.overdue_installment_amount, 0) as overdue_installment_amount,
                 COALESCE(pl.due_today_installments, 0) as due_today_installments,
+                COALESCE(pl.due_today_installment_amount, 0) as due_today_installment_amount,
                 COALESCE(pl.upcoming_installments, 0) as upcoming_installments,
                 pl.last_overdue_installment,
 
@@ -86,6 +87,7 @@ class DebtCollection {
                 COALESCE(nd.normal_due_amount, 0) as normal_due_amount,
                 COALESCE(nd.dated_debt, 0) as dated_debt,
                 COALESCE(nd.overdue_receipt_amount, 0) as overdue_receipt_amount,
+                COALESCE(nd.due_today_receipt_amount, 0) as due_today_receipt_amount,
                 nd.last_overdue_receipt,
 
                 lc.call_date as last_call_date, lc.call_status as last_call_status, lc.channel as last_call_channel,
@@ -108,6 +110,7 @@ class DebtCollection {
                            SUM(CASE WHEN isch.due_date < CURDATE() THEN {$due} ELSE 0 END) AS overdue_installment_amount,
                            MAX(CASE WHEN isch.due_date < CURDATE() AND {$due} > 0.009 THEN isch.due_date END) AS last_overdue_installment,
                            SUM(isch.due_date = CURDATE() AND {$due} > 0.009) AS due_today_installments,
+                           SUM(CASE WHEN isch.due_date = CURDATE() THEN {$due} ELSE 0 END) AS due_today_installment_amount,
                            SUM(isch.due_date > CURDATE() AND {$due} > 0.009) AS upcoming_installments
                     FROM installment_plans ip
                     INNER JOIN cases c ON c.id = ip.case_id
@@ -119,6 +122,7 @@ class DebtCollection {
                 LEFT JOIN (
                     SELECT days.patient_id, MIN(days.due_date) AS next_normal_due_date, SUM(days.balance) AS dated_debt,
                            SUM(CASE WHEN days.due_date < CURDATE() THEN days.balance ELSE 0 END) AS overdue_receipt_amount,
+                           SUM(CASE WHEN days.due_date = CURDATE() THEN days.balance ELSE 0 END) AS due_today_receipt_amount,
                            MAX(CASE WHEN days.due_date < CURDATE() THEN days.due_date END) AS last_overdue_receipt,
                            -- all that is late, or else what is due on the first day
                            COALESCE(NULLIF(SUM(CASE WHEN days.due_date < CURDATE() THEN days.balance ELSE 0 END), 0),
@@ -224,7 +228,7 @@ class DebtCollection {
         unset($row);
 
         if ($dueDateFrom !== '' && $dueDateTo !== '') {
-            $inDays = $this->dueBetween($dueDateFrom, $dueDateTo, $doctorId);
+            $inDays = array_flip(array_column($this->agreedDays($dueDateFrom, $dueDateTo, $doctorId), 'patient_id'));
             $rows = array_values(array_filter($rows, fn($r) => isset($inDays[(int)$r['patient_id']])
                 || (self::promiseOpen($r) && $r['promised_date'] >= $dueDateFrom && $r['promised_date'] <= $dueDateTo)));
         }
@@ -296,21 +300,38 @@ class DebtCollection {
                 HAVING balance >= " . PatientDebt::SMALLEST;
     }
 
-    /** Patients with an unpaid instalment or a receipt's day between two days: [patient id => true]. */
-    private function dueBetween(string $from, string $to, ?int $doctorId): array {
+    /**
+     * Every unpaid instalment and every receipt's own day between two days, the
+     * earliest first: [['patient_id', 'due_date', 'kind' => installment|receipt,
+     * 'number' (of the instalment, else 0), 'amount']].
+     */
+    public function agreedDays(string $from, string $to, ?int $doctorId = null): array {
         $scope = $doctorId !== null ? " AND pf.doctor_id = {$doctorId}" : '';
-        $rows = $this->db->fetchAll(
-            "SELECT dr.patient_id FROM (" . self::datedReceiptsSql($scope) . ") dr WHERE dr.due_date BETWEEN :rf AND :rt
-             UNION
-             SELECT pf.patient_id
+        $due = Installment::rowDueSql('isch');
+        return $this->db->fetchAll(
+            "SELECT dr.patient_id, dr.due_date, 'receipt' AS kind, 0 AS number, dr.balance AS amount
+             FROM (" . self::datedReceiptsSql($scope) . ") dr WHERE dr.due_date BETWEEN :rf AND :rt
+             UNION ALL
+             SELECT pf.patient_id, isch.due_date, 'installment', isch.installment_number, {$due}
              FROM installment_schedule isch
              INNER JOIN installment_plans ip ON ip.id = isch.plan_id AND ip.status = 'active'
              INNER JOIN cases c ON c.id = ip.case_id
              INNER JOIN patient_folders pf ON pf.id = c.folder_id
-             WHERE " . Installment::rowDueSql('isch') . " > 0.009 AND isch.due_date BETWEEN :if AND :it{$scope}",
+             WHERE {$due} > 0.009 AND isch.due_date BETWEEN :if AND :it{$scope}
+             ORDER BY due_date, patient_id, number",
             ['rf' => $from, 'rt' => $to, 'if' => $from, 'it' => $to]
         );
-        return array_fill_keys(array_map('intval', array_column($rows, 'patient_id')), true);
+    }
+
+    /** Patients who promised to pay between two days and said nothing later: ids (the promise may be kept by now). */
+    public function promisedBetween(string $from, string $to): array {
+        return array_map('intval', array_column($this->db->fetchAll(
+            "SELECT cl.patient_id FROM call_logs cl
+             WHERE cl.promised_date BETWEEN :pf AND :pt
+               AND cl.id = (SELECT l.id FROM call_logs l WHERE l.patient_id = cl.patient_id AND l.promised_date IS NOT NULL
+                            ORDER BY l.call_date DESC, l.id DESC LIMIT 1)",
+            ['pf' => $from, 'pt' => $to]
+        ), 'patient_id'));
     }
 
     /**
@@ -322,7 +343,7 @@ class DebtCollection {
      * patient id => [
      *   'doctors'    => [doctor id => ['name', 'debt']], the largest debt first
      *                   (id 0: an X-ray no doctor of the clinic asked for)
-     *   'works'      => [['date', 'no', 'doctor', 'debt', 'old']], oldest first
+     *   'works'      => [['date', 'no', 'doctor_id', 'doctor', 'debt', 'old']], oldest first
      *   'work_date'  => the oldest of those days, or null
      *   'discount'   => taken off approved receipts (already out of the debt)
      *   'unapproved' => on receipts not approved yet (not a debt yet)
@@ -339,7 +360,7 @@ class DebtCollection {
         $add = function (int $pid, int $doctorId, string $doctor, string $date, string $no, float $debt, bool $old) use (&$out) {
             $out[$pid]['doctors'][$doctorId]['name'] = $doctor;
             $out[$pid]['doctors'][$doctorId]['debt'] = ($out[$pid]['doctors'][$doctorId]['debt'] ?? 0) + $debt;
-            $out[$pid]['works'][] = ['date' => $date, 'no' => $no, 'doctor' => $doctor, 'debt' => $debt, 'old' => $old];
+            $out[$pid]['works'][] = ['date' => $date, 'no' => $no, 'doctor_id' => $doctorId, 'doctor' => $doctor, 'debt' => $debt, 'old' => $old];
         };
 
         $invoices = $this->db->fetchAll(
@@ -710,6 +731,26 @@ class DebtCollection {
         return max(0.0, min((float)$d['total_debt'], (float)($d['promised_amount'] ?? 0) - (float)($d['paid_since_promise'] ?? 0)));
     }
 
+    /**
+     * The money that should have come in by today: what is late or due today on
+     * instalments and receipts, or on a promise whose day is here. Never more than
+     * the debt, and 0 while the patient has a later day (a promise still waiting).
+     * A promise without an amount was about the whole debt.
+     */
+    public static function dueNow(array $d): float {
+        $promise = self::promiseState($d);
+        if ($promise === 'waiting') {
+            return 0.0;
+        }
+        $promised = in_array($promise, ['today', 'broken'], true)
+            ? ((float)($d['promised_amount'] ?? 0) > 0 ? self::promiseLeft($d) : (float)$d['total_debt']) : 0.0;
+        // A promise may be about the instalments, so those two are not added up. A
+        // receipt still dated here was sent after the promise: a debt beside it.
+        $installments = (float)$d['overdue_installment_amount'] + (float)$d['due_today_installment_amount'];
+        $receipts = (float)$d['overdue_receipt_amount'] + (float)$d['due_today_receipt_amount'];
+        return min((float)$d['total_debt'], max($installments, $promised) + $receipts);
+    }
+
     private static function promiseOpen(array $d): bool {
         return in_array(self::promiseState($d), ['waiting', 'today', 'broken'], true);
     }
@@ -1066,27 +1107,44 @@ class DebtCollection {
     }
 
     /**
+     * Money that came in on debts since a day: every approved receipt of the
+     * counter, X-ray debts, and instalments of the old kind (without a receipt).
+     * patient_debt_payments is only the cover sheet of such receipts, so adding
+     * it here would count the same money twice.
+     * @return array day (Y-m-d) => amount
+     */
+    public function collected(string $from, ?int $doctorId = null): array {
+        $doctor = $doctorId !== null ? (int)$doctorId : 0;
+        $mine = fn(string $case) => $doctor
+            ? " AND EXISTS (SELECT 1 FROM cases c JOIN patient_folders pf ON pf.id = c.folder_id WHERE c.id = {$case} AND pf.doctor_id = {$doctor})" : '';
+        $out = [];
+        foreach ([
+            "SELECT DATE(p.payment_date) AS day, SUM(p.amount) AS t FROM payments p
+             WHERE p.status = 'approved' AND p.payment_date >= :m" . $mine('p.case_id') . ' GROUP BY day',
+            'SELECT DATE(xp.created_at) AS day, SUM(xp.amount) AS t FROM xray_debt_payments xp
+             WHERE xp.created_at >= :m' . ($doctor ? " AND EXISTS (SELECT 1 FROM patient_xray_debts d JOIN xray_requests xr ON xr.id = d.request_id
+                   WHERE d.id = xp.debt_id AND xr.requested_by = {$doctor})" : '') . ' GROUP BY day',
+            'SELECT DATE(ip.paid_at) AS day, SUM(ip.amount) AS t FROM installment_payments ip
+             WHERE ip.payment_id IS NULL AND ip.paid_at >= :m'
+                . ($doctor ? $mine('(SELECT pl.case_id FROM installment_plans pl WHERE pl.id = ip.plan_id)') : '') . ' GROUP BY day',
+        ] as $sql) {
+            try {
+                foreach ($this->db->fetchAll($sql, ['m' => $from]) as $r) {
+                    $out[$r['day']] = ($out[$r['day']] ?? 0.0) + (float)$r['t'];
+                }
+            } catch (Exception $e) { /* table optional */ }
+        }
+        ksort($out);
+        return $out;
+    }
+
+    /**
      * Get statistics for dashboard
      */
     public function getStatistics() {
         $totals = PatientDebt::totals();
         $debtors = 'SELECT pd.patient_id FROM ' . PatientDebt::tableSql() . ' pd WHERE pd.total_debt > 0';
         $count = fn(string $sql) => (int)($this->db->fetch($sql)['n'] ?? 0);
-
-        // Money that came in on debts this month: every approved receipt of the
-        // counter, X-ray debts, and instalments of the old kind (without a receipt).
-        // patient_debt_payments is only the cover sheet of such receipts, so adding
-        // it here would count the same money twice.
-        $collected = 0.0;
-        foreach ([
-            "SELECT COALESCE(SUM(amount), 0) t FROM payments WHERE status = 'approved' AND payment_date >= :m",
-            'SELECT COALESCE(SUM(amount), 0) t FROM xray_debt_payments WHERE created_at >= :m',
-            'SELECT COALESCE(SUM(amount), 0) t FROM installment_payments WHERE payment_id IS NULL AND paid_at >= :m',
-        ] as $sql) {
-            try {
-                $collected += (float)$this->db->fetch($sql, ['m' => date('Y-m-01')])['t'];
-            } catch (Exception $e) { /* table optional */ }
-        }
 
         return [
             'total_debtors' => $totals['patients'],
@@ -1095,7 +1153,7 @@ class DebtCollection {
             'never_called' => $count("SELECT COUNT(*) AS n FROM ({$debtors}) d
                 WHERE NOT EXISTS (SELECT 1 FROM call_logs cl WHERE cl.patient_id = d.patient_id)"),
             'follow_ups_due' => $this->followUpsDue(),
-            'collected_month' => $collected,
+            'collected_month' => array_sum($this->collected(date('Y-m-01'))),
         ];
     }
 

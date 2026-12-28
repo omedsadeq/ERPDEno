@@ -20,6 +20,7 @@ if (!$__gate->isAccountant() && !$__gate->isAdmin() && !$__gate->isDoctor()) {
 require_once __DIR__ . '/../includes/header.php';
 require_once __DIR__ . '/../classes/Permission.php';
 require_once __DIR__ . '/../classes/DebtCollection.php';
+require_once __DIR__ . '/../classes/WhatsApp.php';
 
 $permission = Permission::getInstance();
 if (!$isAccountant && !$isAdmin && !$isDoctor) {
@@ -162,15 +163,6 @@ $queueRemaining = count(array_filter($debtors, function ($d) use ($todayStr, $qu
     return $queuePriority($d) > 0
         && (empty($d['last_call_date']) || substr($d['last_call_date'], 0, 10) !== $todayStr);
 }));
-
-// WhatsApp helper: 07xx… -> 9647xx…
-$waNumber = function ($phone) {
-    $digits = preg_replace('/\D+/', '', (string)$phone);
-    if ($digits === '') return '';
-    if (strpos($digits, '964') === 0) return $digits;
-    if ($digits[0] === '0') return '964' . substr($digits, 1);
-    return '964' . $digits;
-};
 ?>
 
 <style>
@@ -794,7 +786,7 @@ $waNumber = function ($phone) {
                     if ($isOptOut) {
                         $rowClass .= ' row-optout';
                     }
-                    $waPhone = $waNumber($debtor['phone'] ?? '');
+                    $waPhone = WhatsApp::firstNumber($debtor['phone'], $debtor['phone2']);
                     $waText = 'بەڕێز ' . $debtor['patient_name'] . '، لە ' . CLINIC_NAME
                         . '. بڕی قەرزی ماوەت: ' . number_format($debtor['total_debt'])
                         . ' دینار. تکایە بۆ پارەدان سەردانمان بکە یان پەیوەندیمان پێوە بکە. سوپاس.';
@@ -967,7 +959,7 @@ $waNumber = function ($phone) {
                             </button>
                             <?php if ($waPhone !== ''): ?>
                             <a class="dc-btn dc-btn-wa" target="_blank" rel="noopener"
-                               href="https://wa.me/<?= htmlspecialchars($waPhone) ?>?text=<?= rawurlencode($waText) ?>"
+                               href="<?= htmlspecialchars(WhatsApp::link($waPhone, $waText)) ?>"
                                title="ناردنی نامەی واتسئاپ">
                                 <i class="fab fa-whatsapp"></i>
                             </a>

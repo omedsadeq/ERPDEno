@@ -27,6 +27,7 @@ $currentPageFull = $currentDir . '/' . $currentPage;
 // count (Task 14; accounting_reports is read-only history since Task 13).
 $pendingAccountingReports = 0;
 $followUpsDueCount = 0;
+$remindersDueCount = 0;
 if (isset($financeGroups['approvals'])) {
     require_once __DIR__ . '/../classes/ApprovalQueue.php';
     $pendingAccountingReports = (new ApprovalQueue())->counts()['badge'];
@@ -36,6 +37,9 @@ if (isset($financeGroups['approvals'])) {
 if ($permission->can('page.debt_collection') && ($isAccountant || $isAdmin || $isDoctor)) {
     require_once __DIR__ . '/../classes/DebtCollection.php';
     $followUpsDueCount = (new DebtCollection())->followUpsDue($auth->isRestrictedDoctor() ? (int)($currentUser['id'] ?? 0) : null);
+    // and the WhatsApp reminders nobody sent yet
+    require_once __DIR__ . '/../classes/DebtReminder.php';
+    $remindersDueCount = DebtReminder::unsent($auth->isRestrictedDoctor() ? (int)($currentUser['id'] ?? 0) : null);
 }
 
 // Prescriptions waiting at the دەرمانخانە counter. Wrapped because the table

@@ -709,6 +709,7 @@ function displayPlanDetails(data) {
                 <i class="fas fa-calendar-alt" style="font-size: 13px; margin-left: 4px; color: var(--text-secondary);"></i>
                 هەموو قیستەکان
             </h4>
+            ${['active', 'completed'].includes(data.status) ? `<a href="<?= APP_URL ?>/cases/installment-contract.php?plan=${Number(data.plan_id)}" target="_blank" class="btn btn-sm btn-secondary" style="margin-inline-start:auto;margin-inline-end:10px;"><i class="fas fa-file-signature"></i> گرێبەستی قیست</a>` : ''}
             <span style="font-size: 12px; color: var(--text-secondary); font-family: var(--app-font-family);">${String(data.number_of_installments).replace(/[٠-٩]/g, d => '0123456789'['٠١٢٣٤٥٦٧٨٩'.indexOf(d)])} قیست</span>
         </div>
 

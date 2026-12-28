@@ -3,7 +3,7 @@
 require_once __DIR__ . '/finance_nav_map.php';
 $financeGroups = finance_nav_groups();
 $financeCurrentGroup = finance_nav_group_of(finance_nav_page());
-$financeBadges = finance_nav_badges($financeGroups, (int)($pendingAccountingReports ?? 0), (int)($followUpsDueCount ?? 0));
+$financeBadges = finance_nav_badges($financeGroups, (int)($pendingAccountingReports ?? 0), (int)($followUpsDueCount ?? 0), (int)($remindersDueCount ?? 0));
 $financeBadgeTotal = (int)($financeBadges['group:approvals'] ?? 0) + (int)($financeBadges['group:debts'] ?? 0);
 ?>
 <?php if ($financeGroups): ?>

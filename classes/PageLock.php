@@ -61,6 +61,7 @@ class PageLock
         'cases/receipt.php'                      => 'cases/view.php',
         'cases/voucher.php'                      => 'cases/view.php',
         'cases/arch-work-receipt.php'            => 'cases/view.php',
+        'cases/installment-contract.php'         => 'cases/view.php',
         'cases/export_excel.php'                 => 'cases/index.php',
         'cases/export_pdf.php'                   => 'cases/index.php',
         'patients/advance-receipt.php'           => 'patients/view.php',

@@ -5542,7 +5542,9 @@ body.has-bulk-bar .page-content { padding-bottom: 76px; }
                             if ($schRow['dynamic_remaining'] > 0) { $installmentNextDue = $schRow['due_date']; break; }
                         }
                     ?>
-                    <h5 class="mt-4"><i class="fas fa-credit-card"></i> پلانی قیست</h5>
+                    <h5 class="mt-4" style="display:flex;align-items:center;gap:8px;"><i class="fas fa-credit-card"></i> پلانی قیست
+                        <a href="<?= APP_URL ?>/cases/installment-contract.php?plan=<?= (int)$installmentPlan['id'] ?>" target="_blank" class="btn btn-sm btn-primary" style="margin-inline-start:auto;"><i class="fas fa-file-signature"></i> گرێبەستی قیست</a>
+                    </h5>
                     <div class="installment-finance-note">
                         <div class="installment-finance-note-icon"><i class="fas fa-wallet"></i></div>
                         <div class="installment-finance-note-content">

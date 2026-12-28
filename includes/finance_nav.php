@@ -21,5 +21,5 @@ module_nav_render([
     'groups' => $financeGroups,
     'current' => $financeGroup,
     'page' => $financePage,
-    'badges' => finance_nav_badges($financeGroups, (int)($pendingAccountingReports ?? 0), (int)($followUpsDueCount ?? 0)),
+    'badges' => finance_nav_badges($financeGroups, (int)($pendingAccountingReports ?? 0), (int)($followUpsDueCount ?? 0), (int)($remindersDueCount ?? 0)),
 ]);

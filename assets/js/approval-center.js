@@ -2290,7 +2290,9 @@
             ['ژمارەی قیست', plan.number_of_installments],
             ['دەستپێک', plan.start_date],
         ]);
-        html += '<div style="margin-bottom:10px;"><span class="status-chip ' + st[1] + '">' + esc(st[0]) + '</span></div>';
+        html += '<div style="margin-bottom:10px;"><span class="status-chip ' + st[1] + '">' + esc(st[0]) + '</span>'
+            + (isApprovedPlan ? ' <a class="btn btn-secondary btn-sm" style="margin-inline-start:8px;" target="_blank" href="' + esc(APP_URL + '/cases/installment-contract.php?plan=' + Number(plan.id))
+                + '"><i class="fas fa-file-signature"></i> گرێبەستی قیست</a>' : '') + '</div>';
         if (isApprovedPlan) {
             html += approvedEditBarHtml({
                 canEdit: !!data.can_edit_approved,

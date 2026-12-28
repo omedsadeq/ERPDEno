@@ -143,6 +143,9 @@ foreach ($installments as $inst):
                 <button type="button" class="btn btn-sm btn-info" onclick="viewPlanDetails(<?= (int)$inst['id'] ?>)" title="وردەکاری قیستەکان">
                     <i class="fas fa-list-alt"></i>
                 </button>
+                <a href="<?= APP_URL ?>/cases/installment-contract.php?plan=<?= (int)$inst['id'] ?>" target="_blank" class="btn btn-sm btn-secondary" title="چاپکردنی گرێبەستی قیست">
+                    <i class="fas fa-file-signature"></i>
+                </a>
             </div>
         </td>
     </tr>

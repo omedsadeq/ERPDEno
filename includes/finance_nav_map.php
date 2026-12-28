@@ -48,10 +48,13 @@ function finance_nav_definitions(): array
         'debts' => [
             'label' => 'قەرز و قیست', 'icon' => 'fa-hand-holding-usd', 'color' => '#d97706',
             'items' => [
+                ['page' => 'debt-overview', 'url' => 'debt-overview.php', 'label' => 'پوختەی قەرز', 'icon' => 'fa-chart-pie', 'can' => 'page.debts'],
                 ['page' => 'debts', 'url' => 'debts.php', 'label' => 'قەرزەکان', 'icon' => 'fa-hand-holding-usd', 'can' => 'page.debts'],
+                ['page' => 'debt-ageing', 'url' => 'debt-ageing.php', 'label' => 'تەمەنی قەرز', 'icon' => 'fa-hourglass-half', 'can' => 'page.debts'],
                 ['page' => 'installments', 'url' => 'installments.php', 'label' => 'قیستەکان', 'icon' => 'fa-credit-card', 'can' => 'page.installments'],
                 ['page' => 'accountant/debt-collection', 'url' => 'accountant/debt-collection.php', 'label' => 'کۆکردنەوەی قەرز', 'icon' => 'fa-phone-volume', 'can' => 'page.debt_collection', 'roles' => ['admin', 'accountant', 'doctor']],
                 ['page' => 'accountant/call-reports', 'url' => 'accountant/call-reports.php', 'label' => 'ڕاپۆرتی پەیوەندییەکان', 'icon' => 'fa-chart-bar', 'can' => 'page.debt_collection', 'roles' => ['admin', 'accountant', 'doctor']],
+                ['page' => 'debt-settings', 'url' => 'debt-settings.php', 'label' => 'ڕێکخستنی قەرز', 'icon' => 'fa-sliders', 'can' => 'page.debts', 'roles' => ['admin']],
             ],
         ],
         'expenses' => [
@@ -120,7 +123,8 @@ function finance_nav_group_of(string $page): ?string
     return module_nav_group_of(finance_nav_definitions(), finance_nav_canonical_page($page));
 }
 
-function finance_nav_badges(array $groups, int $approvals, int $followUps): array
+/** $reminders: WhatsApp messages of debt-overview.php nobody sent yet. */
+function finance_nav_badges(array $groups, int $approvals, int $followUps, int $reminders = 0): array
 {
     $badges = [];
     if (isset($groups['approvals'])) {
@@ -128,8 +132,9 @@ function finance_nav_badges(array $groups, int $approvals, int $followUps): arra
     }
     foreach ($groups['debts']['items'] ?? [] as $item) {
         if ($item['page'] === 'accountant/debt-collection') {
-            $badges['group:debts'] = $followUps;
+            $badges['group:debts'] = $followUps + $reminders;
             $badges['page:accountant/debt-collection'] = $followUps;
+            $badges['page:debt-overview'] = $reminders;
         }
     }
     return $badges;
