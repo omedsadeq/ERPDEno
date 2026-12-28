@@ -1306,7 +1306,8 @@ class ApprovalReversal
         require_once __DIR__ . '/XrayManager.php';
         $manager = new XrayManager();
         $role = $_SESSION['role'] ?? (defined('ROLE_ACCOUNTANT') ? ROLE_ACCOUNTANT : 'accountant');
-        $note = ($mode === self::MODE_REMOVE ? 'سڕدرایەوە لە ناوەندی پەسەندکردن: ' : 'کرایەوە بۆ دەستکاری: ') . $reason;
+        $removedAt = $role === ROLE_XRAY_DEPARTMENT ? 'سڕدرایەوە لە بەشی ئێکسڕەی: ' : 'سڕدرایەوە لە ناوەندی پەسەندکردن: ';
+        $note = ($mode === self::MODE_REMOVE ? $removedAt : 'کرایەوە بۆ دەستکاری: ') . $reason;
 
         $this->db->beginTransaction();
         try {
@@ -1314,8 +1315,11 @@ class ApprovalReversal
             if (!$request) {
                 throw new RuntimeException('داواکاری ئێکسڕەی نەدۆزرایەوە');
             }
+            // One sent back to the accountant after its approval may still carry
+            // its money, so سڕینەوە closes it the same way.
             $decided = !empty($request['accountant_approved_at'])
-                && !in_array($request['request_status'], ['pending_accountant', 'returned_to_accountant', 'cancelled'], true);
+                && !in_array($request['request_status'], ['pending_accountant', 'cancelled'], true)
+                && ($mode === self::MODE_REMOVE || $request['request_status'] !== 'returned_to_accountant');
             if (!$decided) {
                 throw new RuntimeException('دۆخی داواکارییەکە گۆڕاوە — پەڕەکە نوێ بکەرەوە');
             }

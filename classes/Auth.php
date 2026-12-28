@@ -194,6 +194,31 @@ class Auth {
     }
 
     /**
+     * «داشکاندن»ی ئێکسڕەی: the X-ray department, the accountant and the admin
+     * always; a doctor (or anyone else) only while the switch is off.
+     */
+    public function canDiscountXray(): bool {
+        require_once __DIR__ . '/Settings.php';
+        return $this->isLoggedIn()
+            && ($this->isAdmin() || $this->isAccountant() || $this->isXrayDepartment()
+                || !Settings::getBool(Settings::XRAY_DISCOUNT_STAFF_ONLY));
+    }
+
+    /** Approving an X-ray's payment: the accountant and the admin; the X-ray department by its switch. */
+    public function canSettleXray(): bool {
+        require_once __DIR__ . '/Settings.php';
+        return $this->canHandleXrayPayments()
+            || ($this->isXrayDepartment() && Settings::getBool(Settings::XRAY_STAFF_SETTLE));
+    }
+
+    /** Cancelling any X-ray request with its money: same people, the X-ray department by its own switch. */
+    public function canRemoveXray(): bool {
+        require_once __DIR__ . '/Settings.php';
+        return $this->canHandleXrayPayments()
+            || ($this->isXrayDepartment() && Settings::getBool(Settings::XRAY_STAFF_REMOVE));
+    }
+
+    /**
      * Get current user
      */
     public function getCurrentUser() {

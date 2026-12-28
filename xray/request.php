@@ -10,6 +10,8 @@ require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/XrayManager.php';
 require_once __DIR__ . '/../classes/Patient.php';
 require_once __DIR__ . '/../classes/DentalChart.php';
+require_once __DIR__ . '/../classes/Settings.php';
+require_once __DIR__ . '/../classes/CbctAreas.php';
 
 $auth = new Auth();
 require_once __DIR__ . '/../classes/Permission.php';
@@ -38,6 +40,18 @@ $success = '';
 // else's behalf and MUST say whose, including for the outside doctors who
 // refer patients here just for imaging.
 $canPickDoctor = $auth->isAdmin() || !$auth->isDoctor();
+
+// «ڕێکخستنەکان ← ئێکسڕەی»: who may write a discount here, and whether a CBCT is
+// asked for by the machine's five areas instead of by teeth.
+$canDiscount = $auth->canDiscountXray();
+$cbctByArea = Settings::getBool(Settings::XRAY_CBCT_AREAS);
+// … and, by the department's own choice (xray/cbct-options.php), with or without
+// the jaw, and priced by hand or by the number of areas.
+$cbctAsksJaw = CbctAreas::asksJaw();
+$cbctPricedByAreas = $cbctByArea && CbctAreas::pricesByAreas();
+$cbctPosted = static function () use ($cbctAsksJaw) {
+    return CbctAreas::clean($cbctAsksJaw ? ($_POST['cbct_jaw'] ?? 'both') : null, $_POST['cbct_areas'] ?? []);
+};
 
 // The only reasons an x-ray is given free of charge (کاش نییە / بەخۆڕایی).
 // Keyed by a stable ascii token so the posted value never depends on how the
@@ -145,6 +159,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if (!$patientId) $errors['patient_id'] = 'Patient is required';
     if (!in_array($xrayType, $allowedXrayTypes, true)) $errors['xray_type'] = 'X-Ray type is required';
+    // A CBCT by area: the areas decide everything the teeth fields would say
+    // (CbctAreas::columns below), so nothing posted in those is kept.
+    $cbctChoice = null;
+    if ($cbctByArea && $xrayType === 'cbct' && !$fullMouth) {
+        $cbctChoice = $cbctPosted();
+        $selectedTeeth = $determineTeeth = $determineDetails = '';
+    }
     // CBCT needs one of its options (Full Mouth / 2 Segments / 1 Segment × report); other types store none.
     $cbctOption = null;
     if ($xrayType === 'cbct') {
@@ -152,6 +173,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!isset(XRAY_CBCT_OPTIONS[$cbctOption])) {
             $errors['cbct_option'] = 'Please choose a CBCT option (Full Mouth / 2 Segments / 1 Segment — with or without report)';
             $cbctOption = null;
+        } elseif ($cbctPricedByAreas && !$fullMouth && !$cbctChoice) {
+            $errors['cbct_option'] = 'ناوچەی وێنەکە هەڵبژێرە — نرخەکە بەپێی ژمارەی ناوچەکانە';
+        } elseif ($cbctPricedByAreas) {
+            // only with / without report is the person's own answer here
+            $cbctOption = ($fullMouth ? 'full' : CbctAreas::segment(count($cbctChoice['areas'])))
+                . (XRAY_CBCT_OPTIONS[$cbctOption]['report'] ? '_report' : '_no_report');
         }
     }
     if (!in_array($xrayReason, $allowedXrayReasons, true)) $errors['xray_reason'] = 'Reason is required';
@@ -168,7 +195,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ? XrayManager::computePrice($xrayType, $cbctOption, (bool)$fullMouth, $determineDetails, $selectedTeeth)
         : ['mode' => null, 'price' => 0.0];
     $amount = $priced['mode'] !== null ? $priced['price'] : max(0, floatval($_POST['amount'] ?? 0));
-    $discountAmount = $paymentType === 'dont_cash' ? 0.0 : max(0, floatval($_POST['discount_amount'] ?? 0));
+    // Who may not discount has no box for it, and a posted figure is ignored.
+    $discountAmount = ($paymentType === 'dont_cash' || !$canDiscount) ? 0.0 : max(0, floatval($_POST['discount_amount'] ?? 0));
     if ($discountAmount > $amount) {
         $errors['discount'] = 'داشکاندن نابێت لە بڕی پارە زیاتر بێت';
     }
@@ -214,6 +242,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'selected_teeth' => $selectedTeeth,
             'determine_teeth' => $determineTeeth
         ];
+        if ($cbctChoice) {
+            $data = array_merge($data, CbctAreas::columns($cbctChoice));
+        }
 
         $result = $xrayManager->createRequest($data);
 
@@ -845,6 +876,8 @@ $xrayReasons = [
     margin-bottom: 6px;
 }
 .cbct-row:last-child { margin-bottom: 0; }
+.cbct-row[hidden] { display: none; }
+.cbct-by-count { margin-bottom: 10px; font-size: 12.5px; font-weight: 600; color: #6a1b9a; line-height: 1.8; }
 .cbct-scope {
     display: flex; flex-direction: column; justify-content: center;
     font-weight: 700; color: #4a148c; font-size: 13px; direction: ltr; text-align: left;
@@ -1565,8 +1598,11 @@ $xrayReasons = [
                 <?php if (isset($errors['cbct_option'])): ?>
                 <div class="alert alert-error" style="margin-bottom:8px;"><i class="fas fa-exclamation-circle"></i> <?= htmlspecialchars($errors['cbct_option']) ?></div>
                 <?php endif; ?>
+                <?php if ($cbctPricedByAreas): ?>
+                <div class="cbct-by-count" dir="rtl"><i class="fas fa-calculator"></i> نرخەکە خۆی بەپێی ژمارەی ناوچەکان دادەنرێت: ١ ناوچە = ١ بەش، ٢ ناوچە = ٢ بەش، ٣ ناوچە یان زیاتر = هەموو دەم. تۆ تەنها بە ڕاپۆرت یان بێ ڕاپۆرت هەڵبژێرە.</div>
+                <?php endif; ?>
                 <?php foreach (XRAY_CBCT_SCOPES as $scopeKey => $scope): ?>
-                <div class="cbct-row">
+                <div class="cbct-row" data-scope="<?= $scopeKey ?>">
                     <div class="cbct-scope"><?= htmlspecialchars($scope['en']) ?><small><?= htmlspecialchars($scope['ku']) ?></small></div>
                     <?php foreach (['report' => ['With Report', 'بە ڕاپۆرت', 'fa-file-medical'], 'no_report' => ['No Report', 'بێ ڕاپۆرت', 'fa-file']] as $rep => $repLabel):
                         $optKey = $scopeKey . '_' . $rep; ?>
@@ -1594,14 +1630,14 @@ $xrayReasons = [
                     <input type="checkbox" id="fullMouthCheckbox" name="full_mouth" value="1" <?= !empty($_POST['full_mouth']) ? 'checked' : '' ?>>
                     <span>Full Mouth</span>
                 </label>
-                <span class="or-divider">OR</span>
-                <label>
+                <span class="or-divider teeth-only">OR</span>
+                <label class="teeth-only">
                     <input type="checkbox" id="determine_checkbox" <?= !empty($_POST['determine_details']) ? 'checked' : '' ?>>
                     <span>Determine:</span>
                 </label>
-                <input type="text" name="determine_details" id="determineDetailsInput" placeholder="Specify area (e.g. Left side, Right side, Upper arch)..."
+                <input type="text" name="determine_details" id="determineDetailsInput" class="teeth-only" placeholder="Specify area (e.g. Left side, Right side, Upper arch)..."
                        value="<?= htmlspecialchars($_POST['determine_details'] ?? '') ?>">
-                <div class="quick-areas" style="display:flex;gap:4px;flex-wrap:wrap;margin-inline-start:8px;">
+                <div class="quick-areas teeth-only" style="display:flex;gap:4px;flex-wrap:wrap;margin-inline-start:8px;">
                     <button type="button" class="area-chip" data-area="Left side"        data-teeth-side="left">  چەپ</button>
                     <button type="button" class="area-chip" data-area="Right side"       data-teeth-side="right"> ڕاست</button>
                     <button type="button" class="area-chip" data-area="Upper arch"       data-teeth-side="upper"> سەرەوە</button>
@@ -1613,6 +1649,142 @@ $xrayReasons = [
                 .area-chip:hover { background:#c7d2fe; }
                 .area-chip.active { background:#4f46e5; color:#fff; border-color:#4f46e5; }
             </style>
+
+            <?php if ($cbctByArea):
+                $postedAreas = $cbctPosted(); ?>
+            <!-- CBCT by area — the machine's own five, in place of the tooth
+                 numbers while CBCT is chosen (classes/CbctAreas.php) -->
+            <div class="cbct-area-box" id="cbctAreaBox" hidden>
+                <div class="cbct-area-head">
+                    <div class="cbct-options-title"><i class="fas fa-crosshairs"></i> CBCT Area <span>— ناوچەی وێنە</span></div>
+                    <?php if ($cbctAsksJaw): ?>
+                    <div class="cbct-jaw" role="radiogroup" aria-label="شەویلگە">
+                        <?php foreach (CbctAreas::JAWS as $jawKey => $jaw): ?>
+                        <label>
+                            <input type="radio" name="cbct_jaw" value="<?= $jawKey ?>" <?= ($postedAreas['jaw'] ?? 'both') === $jawKey ? 'checked' : '' ?> disabled>
+                            <span><?= htmlspecialchars($jaw['en']) ?> <small><?= htmlspecialchars($jaw['ku']) ?></small></span>
+                        </label>
+                        <?php endforeach; ?>
+                    </div>
+                    <?php endif; ?>
+                </div>
+                <div class="cbct-arch">
+                    <?php foreach (CbctAreas::ordered() as $areaKey => $area): ?>
+                    <label class="cbct-area is-<?= $areaKey ?>">
+                        <input type="checkbox" name="cbct_areas[]" value="<?= $areaKey ?>" <?= in_array($areaKey, $postedAreas['areas'] ?? [], true) ? 'checked' : '' ?> disabled>
+                        <span class="cbct-area-face">
+                            <b><?= htmlspecialchars($area['en']) ?></b>
+                            <small><?= htmlspecialchars($area['ku']) ?></small>
+                            <i><?= implode(' · ', $area['numbers']) ?></i>
+                        </span>
+                    </label>
+                    <?php endforeach; ?>
+                </div>
+                <div class="cbct-area-said" id="cbctAreaSaid" aria-live="polite"></div>
+            </div>
+            <style>
+                .cbct-by-area .teeth-only, .cbct-by-area #dentalChartContainer { display: none !important; }
+                .cbct-area-box { margin-top: 12px; padding: 14px 14px 12px; background: linear-gradient(135deg, #f7f0fb, #efe4f7); border: 1px solid #d9c2e8; border-radius: 10px; direction: ltr; }
+                .cbct-area-box[hidden] { display: none; }
+                .cbct-area-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+                .cbct-area-head .cbct-options-title { margin: 0; }
+                .cbct-jaw { display: inline-flex; padding: 3px; gap: 2px; background: #e3d3ee; border-radius: 9px; }
+                .cbct-jaw label { cursor: pointer; }
+                .cbct-jaw input, .cbct-area input { position: absolute; opacity: 0; pointer-events: none; }
+                .cbct-jaw span { display: block; padding: 6px 12px; border-radius: 7px; font-size: 12px; font-weight: 700; color: #6a1b9a; }
+                .cbct-jaw small { font-weight: 600; opacity: .8; }
+                .cbct-jaw input:checked + span { background: #fff; box-shadow: 0 1px 3px rgba(74,20,140,.22); }
+                .cbct-arch { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 14px 0 10px; align-items: start; }
+                .cbct-area { position: relative; cursor: pointer; }
+                .cbct-area.is-left_molar, .cbct-area.is-right_molar { margin-top: 26px; }
+                .cbct-area.is-left, .cbct-area.is-right { margin-top: 10px; }
+                .cbct-area-face { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 78px; padding: 8px 6px; text-align: center; background: #fff; border: 2px solid #d9c2e8; border-radius: 12px; color: #4a148c; transition: border-color .15s, background .15s; }
+                .cbct-area.is-incisor .cbct-area-face { border-radius: 40px 40px 12px 12px; }
+                .cbct-area:hover .cbct-area-face { border-color: #b388d6; }
+                .cbct-area-face b { font-size: 13.5px; }
+                .cbct-area-face small { font-size: 11.5px; color: #7b5a92; font-weight: 600; }
+                .cbct-area-face i { font-style: normal; font-size: 11px; color: #a187b3; letter-spacing: .5px; }
+                .cbct-area input:checked + .cbct-area-face { background: #6a1b9a; border-color: #6a1b9a; color: #fff; }
+                .cbct-area input:checked + .cbct-area-face small, .cbct-area input:checked + .cbct-area-face i { color: #ecdcf6; }
+                .cbct-area input:focus-visible + .cbct-area-face, .cbct-jaw input:focus-visible + span { outline: 3px solid #b388d6; outline-offset: 2px; }
+                .cbct-area-said { font-size: 12.5px; font-weight: 700; color: #6a1b9a; text-align: center; min-height: 18px; }
+                .cbct-area-said.is-empty { color: #8e6aa8; font-weight: 600; }
+                @media (max-width: 700px) {
+                    .cbct-arch { gap: 5px; }
+                    .cbct-area-face { min-height: 70px; padding: 6px 2px; }
+                    .cbct-area-face b { font-size: 11.5px; }
+                    .cbct-area-face small { font-size: 10px; }
+                }
+            </style>
+            <script>
+            /* Its own small script, like the price one below: the page's large
+               script may fail without taking this choice away. The areas are plain
+               form fields, so switching the type and back keeps them. */
+            (function () {
+                var form = document.getElementById('xrayRequestForm');
+                var box = document.getElementById('cbctAreaBox');
+                var said = document.getElementById('cbctAreaSaid');
+                var full = document.getElementById('fullMouthCheckbox');
+                var areas = Array.prototype.slice.call(box.querySelectorAll('input[name="cbct_areas[]"]'));
+                var options = document.getElementById('cbctOptionsBox');
+                var BY_COUNT = <?= $cbctPricedByAreas ? 'true' : 'false' ?>;
+                /* The segment follows the areas (CbctAreas::segment): only its own
+                   row is offered, and the report answer moves along with it. */
+                function price() {
+                    if (!BY_COUNT) return;
+                    var n = areas.filter(function (a) { return a.checked; }).length;
+                    var scope = full.checked || n > 2 ? 'full' : (n === 2 ? '2seg' : '1seg');
+                    var was = options.querySelector('input[name="cbct_option"]:checked');
+                    options.querySelectorAll('.cbct-row').forEach(function (row) {
+                        row.hidden = row.dataset.scope !== scope;
+                        row.querySelectorAll('input').forEach(function (i) {
+                            i.disabled = row.hidden || box.hidden;
+                            i.required = !i.disabled;
+                        });
+                    });
+                    areas[0].setCustomValidity(!box.hidden && !n && !full.checked ? 'ناوچەی وێنەکە هەڵبژێرە' : '');
+                    if (was && was.value.indexOf(scope + '_') !== 0) {
+                        var next = options.querySelector('input[value="' + scope + was.value.slice(was.value.indexOf('_')) + '"]');
+                        next.checked = true;
+                        next.dispatchEvent(new Event('change', {bubbles: true}));
+                    }
+                }
+                function say() {
+                    var names = areas.filter(function (a) { return a.checked; })
+                        .map(function (a) { return a.parentNode.querySelector('b').textContent; });
+                    var jaw = box.querySelector('input[name="cbct_jaw"]:checked');
+                    said.classList.toggle('is-empty', !names.length);
+                    said.textContent = names.length
+                        ? names.join(', ') + (jaw ? ' — ' + jaw.parentNode.querySelector('span').firstChild.textContent.trim() : '')
+                        : (full.checked ? 'Full Mouth' : 'ناوچەکە هەڵبژێرە — دەتوانیت زیاتر لە یەک هەڵبژێریت');
+                }
+                function sync() {
+                    var type = document.querySelector('input[name="xray_type"]:checked');
+                    var on = !!type && type.value === 'cbct';
+                    form.classList.toggle('cbct-by-area', on);
+                    box.hidden = !on;
+                    box.querySelectorAll('input').forEach(function (i) { i.disabled = !on; });
+                    say();
+                    price();
+                }
+                document.addEventListener('change', function (ev) {
+                    var t = ev.target;
+                    if (t.name === 'xray_type') { setTimeout(sync, 0); return; }
+                    if (box.hidden) return;
+                    if (t.name === 'cbct_areas[]' && t.checked && full.checked) {
+                        full.checked = false;
+                        full.dispatchEvent(new Event('change', {bubbles: true}));
+                    } else if (t === full && full.checked) {
+                        areas.forEach(function (a) { a.checked = false; });
+                    }
+                    say();
+                    price();
+                });
+                sync();
+                document.addEventListener('DOMContentLoaded', sync);
+            })();
+            </script>
+            <?php endif; ?>
 
             <!-- Dental Chart — shared by all four image types; each type keeps its own selection -->
             <div class="dental-chart-box" id="dentalChartContainer">
@@ -1794,7 +1966,7 @@ $xrayReasons = [
                     <!-- The pricing table's figure: read-only (the server recomputes it too).
                          It unlocks only when nothing is priced for the selection. -->
                     <input type="number" name="amount" id="amountInput" value="<?= $_POST['amount'] ?? '0' ?>" min="0" step="1000" readonly
-                           title="نرخی جۆرەکە لە خشتەی نرخەکانەوە دێت و دەستکاری ناکرێت — بۆ کەمکردنەوە خانەی داشکاندن بەکاربهێنە">
+                           title="نرخی جۆرەکە لە خشتەی نرخەکانەوە دێت و دەستکاری ناکرێت<?= $canDiscount ? ' — بۆ کەمکردنەوە خانەی داشکاندن بەکاربهێنە' : '' ?>">
                     <span class="currency"><i class="fas fa-lock xr-lock" title="نرخ قوفڵە"></i></span>
                     <?php if ($auth->isAdmin()): ?>
                     <a href="<?= APP_URL ?>/admin/xray-pricing.php" target="_blank" title="بەڕێوەبردنی نرخەکان"
@@ -1806,6 +1978,7 @@ $xrayReasons = [
                         <i class="fas fa-tag"></i> <span id="priceHintText">جۆری ئێکسڕەی هەڵبژێرە بۆ پیشاندانی نرخ</span>
                     </span>
                 </div>
+                <?php if ($canDiscount): ?>
                 <!-- داشکاندن: its own figure beside the locked fee; the net is what is asked for. -->
                 <div class="amount-field xr-discount-row" id="xrDiscountRow" style="flex-wrap:wrap; gap:6px; margin-top:8px;">
                     <label for="discountInput">داشکاندن:</label>
@@ -1817,6 +1990,7 @@ $xrayReasons = [
                     <span class="form-error" style="color: #f44336; font-size: 12px; flex-basis: 100%;"><?= htmlspecialchars($errors['discount']) ?></span>
                     <?php endif; ?>
                 </div>
+                <?php endif; ?>
                 <style>
                 .amount-field input[readonly] { background: #f3f5f8; color: #243447; cursor: not-allowed; font-weight: 700; }
                 .amount-field input[readonly]:focus { outline: none; box-shadow: none; }
@@ -2535,9 +2709,10 @@ function toggleCbctOptions() {
     if (!box) return;
     const isCbct = document.querySelector('.option-btn input[name="xray_type"]:checked')?.value === 'cbct';
     box.hidden = !isCbct;
-    box.querySelectorAll('input[name="cbct_option"]').forEach((r, i) => {
+    box.querySelectorAll('input[name="cbct_option"]').forEach((r) => {
+        if (r.closest('.cbct-row').hidden) return; // priced by the number of areas: its script owns the rows
         r.disabled = !isCbct;
-        r.required = isCbct && i === 0; // one required radio makes the whole group required
+        r.required = isCbct;
     });
 }
 

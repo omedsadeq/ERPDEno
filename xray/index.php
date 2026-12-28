@@ -7,6 +7,8 @@ require_once __DIR__ . '/../config/config.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/Permission.php';
 require_once __DIR__ . '/../classes/XrayManager.php';
+require_once __DIR__ . '/../classes/CbctAreas.php';
+require_once __DIR__ . '/../includes/xray-money.php';
 
 $auth = new Auth();
 $auth->requireLogin();
@@ -23,6 +25,7 @@ $isAdmin = $auth->isAdmin();
 $isXrayDept = $auth->isXrayDepartment();
 $isAccountant = $auth->isAccountant();
 $xrayManager = new XrayManager();
+$rights = xray_money_rights($auth);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'return_to_accountant') {
     Csrf::require();
@@ -66,7 +69,10 @@ if ($isXrayDept && $status === '' && $reqStatus === '') {
     $filters['request_status_in'] = ['pending_xray', 'in_xray'];
 }
 
-if ($status !== '') {
+if ($status === 'money') {
+    // «چاوەڕوانی پارە»: everything whose payment is still to be decided
+    $filters['request_status_in'] = XrayManager::UNSETTLED;
+} elseif ($status !== '') {
     if (in_array($status, $validRequestStatuses, true)) {
         $filters['request_status'] = $status === 'in_progress' ? 'in_xray' : $status;
     } else {
@@ -99,7 +105,7 @@ if ($dateTo !== '') {
 // first — matching the waiting-room "called in turn" workflow. History and
 // mixed lists keep newest-first.
 $activeQueueStatuses = ['pending_xray', 'in_xray'];
-if (!empty($filters['request_status_in'])
+if (($status !== 'money' && !empty($filters['request_status_in']))
     || in_array($filters['request_status'] ?? '', $activeQueueStatuses, true)) {
     $filters['order'] = 'queue';
 }
@@ -110,6 +116,7 @@ $itemsPerPage = $usePagination ? 15 : 1000;
 $requests = $xrayManager->getAll($page, $itemsPerPage, $filters);
 $totalCount = $xrayManager->count($filters);
 $totalPages = $usePagination ? max(1, (int)ceil($totalCount / $itemsPerPage)) : 1;
+$collected = in_array(true, $rights, true) ? $xrayManager->collectedOnDebts(array_column($requests, 'id')) : [];
 
 $stats = $xrayManager->getStatistics(($isAdmin || $isXrayDept || $isAccountant) ? null : $currentUser['id']);
 $pendingCount = $stats['by_status']['pending_xray'] ?? 0;
@@ -226,6 +233,10 @@ require_once __DIR__ . '/../includes/header.php';
 .xray-table .btn-sm.btn-danger { background:rgba(197,15,31,.08); color:#c50f1f; }
 .xray-table .btn-sm.btn-danger:hover { background:#c50f1f; color:#fff; }
 
+.xray-table .btn-sm.btn-success { background:rgba(16,124,16,.12); color:#0b6a0b; }
+.xray-table .btn-sm.btn-success:hover { background:#107c10; color:#fff; }
+.xr-area { display:block; margin-top:3px; font-size:10.5px; color:#6a1b9a; direction:ltr; }
+
 /* Card foot: pagination + inline mini-stats */
 .xray-card-foot { padding:9px 14px; border-top:1px solid var(--stroke-divider,#e8ebee); background:#fafbfc; }
 .pagination-modern { display:flex; justify-content:center; align-items:center; gap:6px; margin:0 0 8px; }
@@ -298,13 +309,20 @@ require_once __DIR__ . '/../includes/header.php';
         <span class="alert-count"><?= $pendingCount ?></span>
     </a>
     <?php endif; ?>
-    <?php if ($pendingAccountantCount > 0): ?>
+    <?php if ($rights['settle'] && $isXrayDept): ?>
+    <?php if ($pendingAccountantCount + $returnedCount > 0): ?>
+    <a href="?status=money" class="xray-alert info">
+        <i class="fas fa-cash-register"></i> پارەیان پەسەند نەکراوە
+        <span class="alert-count"><?= $pendingAccountantCount + $returnedCount ?></span>
+    </a>
+    <?php endif; ?>
+    <?php elseif ($pendingAccountantCount > 0): ?>
     <a href="<?= ($isAccountant || $isAdmin) ? APP_URL . '/accountant/approval-center.php?tab=xray' : '?status=pending_accountant' ?>" class="xray-alert info">
         <i class="fas fa-cash-register"></i> چاوەڕوانی پارەدان لای ژمێریار
         <span class="alert-count"><?= $pendingAccountantCount ?></span>
     </a>
     <?php endif; ?>
-    <?php if ($returnedCount > 0): ?>
+    <?php if ($returnedCount > 0 && !($rights['settle'] && $isXrayDept)): ?>
     <a href="?status=returned_to_accountant" class="xray-alert danger">
         <i class="fas fa-undo"></i> گەڕاوەتەوە بۆ ژمێریار
         <span class="alert-count"><?= $returnedCount ?></span>
@@ -320,6 +338,12 @@ require_once __DIR__ . '/../includes/header.php';
                     <i class="fas fa-layer-group"></i> هەموو
                     <span class="chip-count"><?= number_format($stats['total'] ?? 0) ?></span>
                 </a>
+                <?php if ($rights['settle']): ?>
+                <a href="?status=money" class="filter-chip <?= $status === 'money' ? 'active' : '' ?>">
+                    <i class="fas fa-cash-register"></i> چاوەڕوانی پارە
+                    <span class="chip-count"><?= $pendingAccountantCount + $returnedCount ?></span>
+                </a>
+                <?php endif; ?>
                 <a href="?status=pending_xray" class="filter-chip <?= $status === 'pending_xray' ? 'active' : '' ?>">
                     <i class="fas fa-clock"></i> چاوەڕوانی ئێکسڕەی
                     <span class="chip-count"><?= $pendingCount ?></span>
@@ -428,7 +452,9 @@ require_once __DIR__ . '/../includes/header.php';
                         <span title="دکتۆری دەرەوە" style="display:inline-block;margin-inline-start:4px;padding:1px 7px;border-radius:999px;background:#fff3e0;color:#b25e09;border:1px solid #ffd9a8;font-size:10px;font-weight:700;">دەرەوە</span>
                         <?php endif; ?>
                     </td>
-                    <td><span class="badge badge-blue"><?= htmlspecialchars($XRAY_TYPES[$request['xray_type']] ?? $request['xray_type']) ?></span></td>
+                    <td><span class="badge badge-blue"><?= htmlspecialchars($XRAY_TYPES[$request['xray_type']] ?? $request['xray_type']) ?></span>
+                        <?php if ($rowAreas = CbctAreas::ofRequest($request)): ?><small class="xr-area"><?= htmlspecialchars(CbctAreas::text($rowAreas)) ?></small><?php endif; ?>
+                    </td>
                     <td><?= htmlspecialchars($XRAY_REASONS[$request['xray_reason']] ?? $request['xray_reason']) ?></td>
                     <td class="amount-cell"><?= number_format((float)$request['amount']) ?></td>
                     <td><span class="badge <?= $paymentClass ?>"><?= htmlspecialchars($paymentStatusLabels[$request['payment_status']] ?? ($request['payment_status'] ?? '')) ?></span></td>
@@ -436,6 +462,14 @@ require_once __DIR__ . '/../includes/header.php';
                     <td class="date-value"><?= date('Y-m-d', strtotime($request['created_at'])) ?></td>
                     <td>
                         <div class="d-flex gap-1 justify-center">
+                            <?php $unsettled = in_array($displayStatus, XrayManager::UNSETTLED, true);
+                                  $rowMoney = $collected || in_array(true, $rights, true) ? xray_money_data($request, $collected) : ''; ?>
+                            <?php if ($unsettled && ($rights['settle'] || $rights['discount'])): ?>
+                            <button type="button" class="btn btn-sm btn-success" <?= $rowMoney ?> onclick="xraySettle(this)"
+                                    title="<?= $rights['settle'] ? 'پەسەندکردنی پارە' : 'داشکاندن' ?>">
+                                <i class="fas fa-<?= $rights['settle'] ? 'cash-register' : 'percentage' ?>"></i>
+                            </button>
+                            <?php endif; ?>
                             <a href="<?= APP_URL ?>/xray/view.php?id=<?= (int)$request['id'] ?>" class="btn btn-sm btn-primary" title="View">
                                 <i class="fas fa-eye"></i>
                             </a>
@@ -451,6 +485,11 @@ require_once __DIR__ . '/../includes/header.php';
                             <a href="<?= APP_URL ?>/xray/receipt.php?id=<?= (int)$request['id'] ?>" class="btn btn-sm btn-secondary" title="Print" target="_blank">
                                 <i class="fas fa-print"></i>
                             </a>
+                            <?php if ($rights['remove'] && $displayStatus !== 'cancelled'): ?>
+                            <button type="button" class="btn btn-sm btn-danger" <?= $rowMoney ?> onclick="xrayRemove(this)" title="هەڵوەشاندنەوەی وەسڵ">
+                                <i class="fas fa-ban"></i>
+                            </button>
+                            <?php endif; ?>
                         </div>
                     </td>
                 </tr>
@@ -512,5 +551,7 @@ function closeReturnModal() {
     document.getElementById('returnToAccountingModal').classList.remove('active');
 }
 </script>
+
+<?php xray_money_dialogs($rights); ?>
 
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

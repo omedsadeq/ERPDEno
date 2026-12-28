@@ -2445,7 +2445,8 @@
         const patientMeta = [r.patient_code, r.patient_phone].filter(Boolean).map(esc).join(' · ');
         const teeth = Number(r.full_mouth) === 1
             ? 'تەواوی دەم'
-            : (r.selected_teeth || r.determine_teeth || r.determine_details || '—');
+            // a CBCT asked for by the machine's areas is named by them
+            : ((r.cbct_areas && r.determine_details) || r.selected_teeth || r.determine_teeth || r.determine_details || '—');
         // Same convention as the invoice/voucher receipts: the plain "چاپ"
         // button just opens the sheet, ?copies=2&autoprint=1 is reserved for
         // the approve-then-print button below.

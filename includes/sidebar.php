@@ -87,6 +87,11 @@ if ($isAdmin || $isAccountant) {
 } elseif ($isDoctor && $permission->can('page.xray_payments')) {
     $awaitingXrayPaymentCount = $db->count('xray_requests', "payment_status IN ('pending', 'awaiting_payment') AND status != 'cancelled' AND requested_by = " . $currentUser['id']);
 }
+// The X-ray department's own approval (settings: ئێکسڕەی): how many requests
+// still wait for their payment to be decided.
+$xrayMaySettle = $isXrayDepartment && $auth->canSettleXray();
+$xrayToSettle = $xrayMaySettle ? $db->count('xray_requests', "request_status IN ('pending_accountant','returned_to_accountant')") : 0;
+$xrayMoneyOpen = $xrayMaySettle && $currentDir === 'xray' && $currentPage === 'index' && ($_GET['status'] ?? '') === 'money';
 // xray/payments.php's own settlement actions retired 2026-08-26 (Task 5);
 // accountant/admin now settle via the Approval Center, so this nav item
 // points there for them instead. Doctors still use xray/payments.php itself
@@ -391,7 +396,16 @@ if (in_array($currentPage, ['appointments', 'reception-call-lists', 'doctor-sche
             </div>
             <div class="nav-group-items">
                 <?php if ($permission->can('page.xray')): ?>
-                <a href="<?= APP_URL ?>/xray/index.php" class="nav-item <?= ($currentDir === 'xray' && $currentPage === 'index') ? 'active' : '' ?>">
+                <?php if ($xrayMaySettle): ?>
+                <a href="<?= APP_URL ?>/xray/index.php?status=money" class="nav-item <?= $xrayMoneyOpen ? 'active' : '' ?>">
+                    <span class="nav-item-icon" style="color:#0b6a0b;background:#e3f3e3;"><i class="fas fa-cash-register"></i></span>
+                    <span class="nav-item-text">پەسەندکردنی پارە</span>
+                    <?php if ($xrayToSettle > 0): ?>
+                    <span class="nav-item-badge badge-warning"><?= $xrayToSettle ?></span>
+                    <?php endif; ?>
+                </a>
+                <?php endif; ?>
+                <a href="<?= APP_URL ?>/xray/index.php" class="nav-item <?= ($currentDir === 'xray' && $currentPage === 'index' && !$xrayMoneyOpen) ? 'active' : '' ?>">
                     <span class="nav-item-icon icon-xray"><i class="fas fa-x-ray"></i></span>
                     <span class="nav-item-text">داواکارییەکان</span>
                     <?php if ($pendingXrayCount > 0): ?>
@@ -427,6 +441,12 @@ if (in_array($currentPage, ['appointments', 'reception-call-lists', 'doctor-sche
                 <a href="<?= APP_URL ?>/xray/report.php" class="nav-item <?= ($currentDir === 'xray' && $currentPage === 'report') ? 'active' : '' ?>">
                     <span class="nav-item-icon" style="color:#0e9f9a;background:#e0f7f5;"><i class="fas fa-chart-bar"></i></span>
                     <span class="nav-item-text">ڕاپۆرتی ئێکسڕەی</span>
+                </a>
+                <?php endif; ?>
+                <?php if (($isXrayDepartment || $auth->isAdmin()) && Settings::getBool(Settings::XRAY_CBCT_AREAS)): // the department's own choices ?>
+                <a href="<?= APP_URL ?>/xray/cbct-options.php" class="nav-item <?= ($currentDir === 'xray' && $currentPage === 'cbct-options') ? 'active' : '' ?>">
+                    <span class="nav-item-icon" style="color:#6a1b9a;background:#f3e5f5;"><i class="fas fa-crosshairs"></i></span>
+                    <span class="nav-item-text">هەڵبژاردنەکانی CBCT</span>
                 </a>
                 <?php endif; ?>
                 <?php if ($isXrayDepartment && $permission->can('page.cashboxes')): ?>

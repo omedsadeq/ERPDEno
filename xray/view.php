@@ -10,6 +10,8 @@ require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/XrayManager.php';
 require_once __DIR__ . '/../classes/Patient.php';
 require_once __DIR__ . '/../classes/S3Uploader.php';
+require_once __DIR__ . '/../classes/CbctAreas.php';
+require_once __DIR__ . '/../includes/xray-money.php';
 
 $db = Database::getInstance();
 $auth = new Auth();
@@ -35,6 +37,7 @@ $isXrayDept = $auth->isXrayDepartment();
 $isAccountant = $auth->isAccountant();
 $canProcess = $isAdmin || $isXrayDept;
 $canHandlePayments = $isAdmin || $isAccountant;
+$rights = xray_money_rights($auth);
 
 // Check access - Admin-controlled permission system
 // - Admin/X-ray department: full access
@@ -101,13 +104,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         $xrayManager->startXray($requestId, $currentUser['id'], $_SESSION['role'] ?? ROLE_XRAY_DEPARTMENT);
         header('Location: ' . APP_URL . '/xray/view.php?id=' . $requestId);
         exit;
-    } elseif ($action === 'cancel' && ($canProcess || $request['requested_by'] == $currentUser['id'])) {
+    } elseif ($action === 'cancel' && ($canProcess || $request['requested_by'] == $currentUser['id'])
+        && in_array($request['request_status'], ['pending', 'pending_accountant'], true)) {
+        // Only while nothing is approved, as the button is shown. An approved
+        // one has money on it and goes through api/xray-actions.php (remove).
         $reason = trim($_POST['cancel_reason'] ?? '');
         $result = $xrayManager->cancelWorkflowRequest($requestId, $currentUser['id'], $_SESSION['role'] ?? '', $reason);
         if ($result['success']) {
             header('Location: ' . APP_URL . '/xray/index.php?cancelled=1');
             exit;
         }
+        $message = $result['message'] ?? 'هەڵوەشاندنەوە سەرنەکەوت';
+        $messageType = 'error';
     } elseif ($action === 'delete_image' && $canProcess) {
         $imageId = intval($_POST['image_id']);
         $xrayManager->deleteImage($imageId, $requestId); // scoped to this request
@@ -196,6 +204,13 @@ if (!empty($request['determine_teeth'])) {
     $determineTeethArray = array_map('intval', array_filter(explode(',', $request['determine_teeth'])));
 }
 
+// A CBCT asked for by the machine's areas shows those, not a tooth chart.
+$cbctAreas = CbctAreas::ofRequest($request);
+if ($cbctAreas) {
+    $determineTeethArray = [];
+}
+$moneyData = xray_money_data($request, $xrayManager->collectedOnDebts([$requestId]));
+
 $pageTitle = $request['request_number'];
 $currentPage = 'xray';
 
@@ -204,6 +219,13 @@ require_once __DIR__ . '/../includes/header.php';
 
 <style>
 /* Modern X-Ray View Styles */
+.xr-money-bar { background: linear-gradient(135deg, #eef8ee, #dff2df); border-top: 2px solid #9ccc9c; flex-wrap: wrap; }
+.action-buttons-bar:not(:has(button, a)) { display: none; }
+.xr-money-bar strong { color: #0b5a0b; }
+.xr-money-bar p { margin: 6px 0 0; font-size: 13px; color: #4a5a4a; }
+.cbct-areas-view .cbct-areas td { border-color: #d9c2e8 !important; }
+.cbct-areas-view .cbct-areas td.is-on { background: #6a1b9a !important; color: #fff !important; }
+.cbct-areas-view .cbct-areas td.cbct-jaw-name { border-color: transparent !important; color: #4a148c; }
 .xray-header {
     display: flex;
     justify-content: space-between;
@@ -847,7 +869,9 @@ require_once __DIR__ . '/../includes/header.php';
         <?php if ($request['priority'] === 'urgent'): ?>
         <span class="urgent-chip"><i class="fas fa-exclamation"></i> پەلەیی</span>
         <?php endif; ?>
-        <?php if (isset($request['payment_status']) && $request['payment_status'] !== ''): ?>
+        <?php // a cancelled receipt waits for no payment
+        $nothingToPay = $request['request_status'] === 'cancelled' && $request['payment_status'] === 'pending_payment'; ?>
+        <?php if (isset($request['payment_status']) && $request['payment_status'] !== '' && !$nothingToPay): ?>
         <?php
         $paymentStatusIcons = [
             'awaiting_payment' => 'hourglass-half',
@@ -873,6 +897,11 @@ require_once __DIR__ . '/../includes/header.php';
         <a href="<?= APP_URL ?>/xray/receipt.php?id=<?= $requestId ?>" class="btn btn-secondary" target="_blank" title="چاپکردن">
             <i class="fas fa-print"></i> چاپ
         </a>
+        <?php if ($rights['remove'] && $request['request_status'] !== 'cancelled'): ?>
+        <button type="button" class="btn btn-secondary" style="color:#c62828;" <?= $moneyData ?> onclick="xrayRemove(this)">
+            <i class="fas fa-ban"></i> هەڵوەشاندنەوەی وەسڵ
+        </button>
+        <?php endif; ?>
         <a href="<?= APP_URL ?>/xray/index.php" class="btn btn-secondary">
             <i class="fas fa-arrow-right"></i> گەڕانەوە
         </a>
@@ -1017,7 +1046,9 @@ if (!empty($request['date_of_birth'])) {
                         <span class="th-en">Determine / Specific Area</span>
                     </th>
                     <td>
-                        <?php if (!empty($request['determine_details'])): ?>
+                        <?php if ($cbctAreas): ?>
+                        <div class="cbct-areas-view"><?= CbctAreas::html($cbctAreas) ?></div>
+                        <?php elseif (!empty($request['determine_details'])): ?>
                         <span style="background: #fff3e0; padding: 6px 12px; border-radius: 6px; border: 1px solid #ffcc80; color: #e65100;">
                             <?= htmlspecialchars($request['determine_details']) ?>
                         </span>
@@ -1049,7 +1080,7 @@ if (!empty($request['date_of_birth'])) {
                 </tr>
                 <?php if ($request['accountant_approved_at']): ?>
                 <tr class="info-row-bilingual">
-                    <th><i class="fas fa-user-tie"></i> پەسەندکردنی ژمێریار</th>
+                    <th><i class="fas fa-user-tie"></i> پەسەندکردنی پارە</th>
                     <td>
                         <?= date('Y-m-d H:i', strtotime($request['accountant_approved_at'])) ?>
                         <?php if (!empty($request['accountant_approved_by_name'])): ?>
@@ -1322,7 +1353,7 @@ if (!empty($request['date_of_birth'])) {
                 </tr>
                 <tr class="info-row-bilingual">
                     <th><i class="fas fa-receipt"></i> دۆخی پارەدان<span class="th-en">Financial State</span></th>
-                    <td><?= htmlspecialchars($PAYMENT_STATUS[$request['payment_status']] ?? $request['payment_status']) ?></td>
+                    <td><?= $nothingToPay ? 'هیچ پارەیەک وەرناگیرێت' : htmlspecialchars($PAYMENT_STATUS[$request['payment_status']] ?? $request['payment_status']) ?></td>
                 </tr>
                 <tr class="info-row-bilingual">
                     <th><i class="fas fa-tasks"></i> دۆخی داواکاری<span class="th-en">Workflow State</span></th>
@@ -1402,6 +1433,19 @@ if (!empty($request['date_of_birth'])) {
             </table>
         </div>
 
+        <?php if (in_array($request['request_status'], XrayManager::UNSETTLED, true) && ($rights['settle'] || $rights['discount'])): ?>
+        <!-- The X-ray department's own approval (settings: ئێکسڕەی) -->
+        <div class="action-buttons-bar xr-money-bar">
+            <div style="flex:1 1 220px;">
+                <strong><i class="fas fa-cash-register"></i> پارەی ئەم ئێکسڕەیە هێشتا پەسەند نەکراوە</strong>
+                <p><?= $rights['settle'] ? 'ئەگەر نەخۆش پارەکەی داوە، لێرە پەسەندی بکە؛ پارەکە دەچێتە سندوقی ئێکسڕەی.' : 'داشکاندن لێرە بنووسە؛ پەسەندکردنی پارە لای ژمێریارە.' ?></p>
+            </div>
+            <button type="button" class="btn btn-success" <?= $moneyData ?> onclick="xraySettle(this)">
+                <i class="fas fa-<?= $rights['settle'] ? 'check' : 'percentage' ?>"></i> <?= $rights['settle'] ? 'پەسەندکردنی پارە' : 'داشکاندن' ?>
+            </button>
+        </div>
+        <?php endif; ?>
+
         <!-- Action Buttons -->
         <?php if ($request['status'] !== 'completed' && $request['status'] !== 'cancelled'): ?>
         <div class="action-buttons-bar">
@@ -1432,7 +1476,7 @@ if (!empty($request['date_of_birth'])) {
                 <?php endif; ?>
             <?php endif; ?>
 
-            <?php if ($request['request_status'] === 'pending' || $request['request_status'] === 'pending_accountant'): ?>
+            <?php if (!$rights['remove'] && ($request['request_status'] === 'pending' || $request['request_status'] === 'pending_accountant')): ?>
             <form method="POST" style="display: inline;" onsubmit="return confirm('ئایا دڵنیایت لە هەڵوەشاندنەوە؟')">
                 <input type="hidden" name="action" value="cancel">
                 <button type="submit" class="btn btn-danger">
@@ -1750,5 +1794,7 @@ if (!empty($request['date_of_birth'])) {
         </form>
     </div>
 </div>
+
+<?php xray_money_dialogs($rights); ?>
 
 <?php require_once __DIR__ . '/../includes/footer.php'; ?>

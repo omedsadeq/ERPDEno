@@ -83,6 +83,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             AutoApproval::ENABLED,
             CashboxLedger::SPLIT_SETTING,
             Settings::WAITING_CALL_RESTRICTED,
+            ...Settings::XRAY_SWITCHES,
         ];
         foreach ($booleanSettingKeys as $booleanKey) {
             if (isset($_POST['settings'][$booleanKey])) {
@@ -116,6 +117,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             if (isset($_POST['settings'][$autoKey]) && $_POST['settings'][$autoKey] !== Settings::get($autoKey, '')) {
                 AuditLog::log('settings_auto_approve', 'settings', null,
                     [$autoKey => Settings::get($autoKey, '')], [$autoKey => $_POST['settings'][$autoKey]]);
+            }
+        }
+
+        // Who approves, discounts and cancels X-ray money — logged the same way.
+        foreach (Settings::XRAY_SWITCHES as $xrayKey) {
+            if (isset($_POST['settings'][$xrayKey]) && $_POST['settings'][$xrayKey] !== Settings::get($xrayKey, '0')) {
+                AuditLog::log('settings_xray', 'settings', null,
+                    [$xrayKey => Settings::get($xrayKey, '0')], [$xrayKey => $_POST['settings'][$xrayKey]]);
             }
         }
 
@@ -739,6 +748,9 @@ require_once __DIR__ . '/../includes/header.php';
         <button class="tab-settings <?= $activeTab === 'access' ? 'active' : '' ?>" onclick="location='?tab=access'">
             <i class="fas fa-user-shield"></i> دەستگەیشتن
         </button>
+        <button class="tab-settings <?= $activeTab === 'xray' ? 'active' : '' ?>" onclick="location='?tab=xray'">
+            <i class="fas fa-x-ray"></i> ئێکسڕەی
+        </button>
         <?php if ($auth->isAdmin()): ?>
         <button class="tab-settings <?= $activeTab === 'doctor_income' ? 'active' : '' ?>" onclick="location='?tab=doctor_income'">
             <i class="fas fa-user-secret"></i> داهاتی دکتۆر
@@ -1243,6 +1255,11 @@ require_once __DIR__ . '/../includes/header.php';
             </button>
         </form>
     </div>
+    <?php endif; ?>
+
+    <!-- X-ray department (classes/Settings.php XRAY_SWITCHES) -->
+    <?php if ($activeTab === 'xray'): ?>
+    <?php require __DIR__ . '/_xray_tab.php'; ?>
     <?php endif; ?>
 
     <!-- General Settings -->

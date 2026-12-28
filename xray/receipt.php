@@ -9,6 +9,7 @@ require_once __DIR__ . '/../classes/Database.php';
 require_once __DIR__ . '/../classes/Auth.php';
 require_once __DIR__ . '/../classes/XrayManager.php';
 require_once __DIR__ . '/../classes/DentalChart.php';
+require_once __DIR__ . '/../classes/CbctAreas.php';
 require_once __DIR__ . '/../classes/NextAppointment.php';
 
 $db = Database::getInstance();
@@ -206,6 +207,8 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
         $request['selected_teeth'] ?? '',
         $request['determine_teeth'] ?? '',
     ]);
+    // A CBCT asked for by the machine's areas prints those, not tooth numbers.
+    $cbctAreas = CbctAreas::ofRequest($request);
     $hasChartTeeth = false;
     foreach ($teethQuadrants as $numbers) {
         if ($numbers) {
@@ -900,8 +903,9 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
                                      sides and hand the x-ray room a mirror image. The
                                      dividing lines are cell borders rather than the
                                      old absolutely-positioned divs, which also gives
-                                     mPDF something it can draw on the ?pdf=1 path. -->
-                                <table class="determine-box">
+                                     mPDF something it can draw on the ?pdf=1 path.
+                                     A CBCT by area prints its areas instead. -->
+                                ' . ($cbctAreas ? CbctAreas::html($cbctAreas) : '<table class="determine-box">
                                     <tr>
                                         <td class="q-cell q-ul">' . ($teethQuadrants['UL'] ? htmlspecialchars(implode(', ', $teethQuadrants['UL'])) : '&nbsp;') . '</td>
                                         <td class="q-cell q-ur">' . ($teethQuadrants['UR'] ? htmlspecialchars(implode(', ', $teethQuadrants['UR'])) : '&nbsp;') . '</td>
@@ -912,7 +916,7 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
                                     </tr>
                                 </table>' . ($request['determine_details']
                                     ? '<div class="determine-note">' . htmlspecialchars($request['determine_details']) . '</div>'
-                                    : '') . '
+                                    : '')) . '
                             </div>
                         </div>
                     </div>

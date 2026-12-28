@@ -513,122 +513,14 @@ try {
 
         // -------------------------------------------------------------- xray
 
+        // The rules live in XrayManager::settle(), shared with the X-ray
+        // department's own approval (api/xray-actions.php).
         case 'xray_settle': {
             require_once __DIR__ . '/../classes/XrayManager.php';
-            $xrayManager = new XrayManager();
-            $role = $_SESSION['role'] ?? ROLE_ACCOUNTANT;
-            $xrayId = (int)($_POST['id'] ?? 0);
-            $decision = $_POST['decision'] ?? '';
-            $note = trim((string)($_POST['note'] ?? ''));
-
-            $request = $xrayId > 0
-                ? $db->fetch("SELECT id, request_status, amount FROM xray_requests WHERE id = :id", ['id' => $xrayId])
-                : null;
-            if (!$request || !in_array($request['request_status'], ['pending_accountant', 'returned_to_accountant'], true)) {
-                echo json_encode(['ok' => false, 'error' => 'پێشتر جێبەجێکراوە', 'stale' => true], JSON_UNESCAPED_UNICODE);
-                break;
-            }
-            if (!in_array($decision, ['approve_payment', 'approve_debt'], true)) {
-                echo json_encode(['ok' => false, 'error' => 'کردارێکی نادروست'], JSON_UNESCAPED_UNICODE);
-                break;
-            }
-
-            $failed = false;
-            $result = ['success' => false];
-
-            // Optional base-amount correction
-            $newAmountRaw = trim((string)($_POST['new_amount'] ?? ''));
-            if ($newAmountRaw !== '') {
-                $newAmount = filter_var($newAmountRaw, FILTER_VALIDATE_FLOAT);
-                if ($newAmount === false || $newAmount < 0) {
-                    echo json_encode(['ok' => false, 'error' => 'بڕی نادروست'], JSON_UNESCAPED_UNICODE);
-                    break;
-                }
-                if (abs($newAmount - (float)$request['amount']) > 0.0001) {
-                    $result = $xrayManager->correctAmount($xrayId, $newAmount, $actorId, $role, $note);
-                    $failed = empty($result['success']);
-                }
-            }
-
-            // Optional discount
-            $discountRaw = trim((string)($_POST['discount_amount'] ?? ''));
-            if (!$failed && $discountRaw !== '') {
-                $discountAmount = filter_var($discountRaw, FILTER_VALIDATE_FLOAT);
-                if ($discountAmount === false || $discountAmount < 0) {
-                    echo json_encode(['ok' => false, 'error' => 'داشکاندنی نادروست'], JSON_UNESCAPED_UNICODE);
-                    break;
-                }
-                // The dialog now PREFILLS داشکاندن with the stored discount, so
-                // "apply whenever > 0" would re-apply the same discount on every
-                // submit and could never clear one. Compare against what is
-                // stored instead: only a real change writes, and typing 0 over
-                // an existing discount removes it. Read after the correction
-                // above, which resets the discount to 0 when the base amount
-                // changed.
-                $storedDiscount = (float)($db->fetch(
-                    "SELECT discount_amount FROM xray_requests WHERE id = :id",
-                    ['id' => $xrayId]
-                )['discount_amount'] ?? 0);
-                if (abs($discountAmount - $storedDiscount) > 0.0001) {
-                    $discountReason = trim((string)($_POST['discount_reason'] ?? ''));
-                    $result = $xrayManager->applyDiscount($xrayId, $discountAmount, $discountReason, $actorId);
-                    $failed = empty($result['success']);
-                }
-            }
-
-            // بڕی وەرگیراوە — how much cash is actually taken at the counter.
-            // It, not the نەقد/قەرز button, decides the settlement once it is
-            // sent: full → نەقد, nothing → قەرز, anything between → part cash
-            // + the rest as x-ray debt. The button is still honoured when the
-            // field is absent (an older cached page) and whenever there is no
-            // money on the request at all (a free/dont_cash x-ray, where
-            // "received 0" means nothing was owed, not "make it debt").
-            if (!$failed) {
-                $current = $db->fetch(
-                    "SELECT amount, final_amount FROM xray_requests WHERE id = :id",
-                    ['id' => $xrayId]
-                ) ?: [];
-                $finalAmount = round((float)(($current['final_amount'] ?? 0) ?: ($current['amount'] ?? 0)), 2);
-
-                $receivedRaw = trim((string)($_POST['received_amount'] ?? ''));
-                $received = null;
-                if ($receivedRaw !== '' && $finalAmount > 0.009) {
-                    $received = filter_var($receivedRaw, FILTER_VALIDATE_FLOAT);
-                    if ($received === false || $received < 0) {
-                        echo json_encode(['ok' => false, 'error' => 'بڕی وەرگیراوی نادروست'], JSON_UNESCAPED_UNICODE);
-                        break;
-                    }
-                    $received = round((float)$received, 2);
-                    if ($received > $finalAmount + 0.009) {
-                        echo json_encode(['ok' => false, 'error' => 'بڕی وەرگیراو لە کۆی کۆتایی زیاترە'], JSON_UNESCAPED_UNICODE);
-                        break;
-                    }
-                }
-
-                // «ڕێکەوت و کاتی پارەدان»: the day the patient really paid, when
-                // the approval comes later; empty = now.
-                try {
-                    $paidAt = XrayManager::parseMoneyDate($_POST['paid_at'] ?? '');
-                } catch (InvalidArgumentException $e) {
-                    echo json_encode(['ok' => false, 'error' => $e->getMessage()], JSON_UNESCAPED_UNICODE);
-                    break;
-                }
-
-                if ($received === null) {
-                    $result = $decision === 'approve_payment'
-                        ? $xrayManager->approvePaymentAndSendToXray($xrayId, $actorId, $role, $note, $paidAt)
-                        : $xrayManager->approveDebtAndSendToXray($xrayId, $actorId, $role, $note);
-                } elseif ($received >= $finalAmount - 0.009) {
-                    $result = $xrayManager->approvePaymentAndSendToXray($xrayId, $actorId, $role, $note, $paidAt);
-                } elseif ($received <= 0.009) {
-                    $result = $xrayManager->approveDebtAndSendToXray($xrayId, $actorId, $role, $note);
-                } else {
-                    $result = $xrayManager->approvePartialAndSendToXray($xrayId, $received, $actorId, $role, $note, $paidAt);
-                }
-            }
-
+            $result = (new XrayManager())->settle((int)($_POST['id'] ?? 0), $_POST, $actorId, $_SESSION['role'] ?? ROLE_ACCOUNTANT);
             if (empty($result['success'])) {
-                echo json_encode(['ok' => false, 'error' => $result['message'] ?? 'کردارەکە جێبەجێ نەکرا'], JSON_UNESCAPED_UNICODE);
+                echo json_encode(['ok' => false, 'error' => $result['message'] ?? 'کردارەکە جێبەجێ نەکرا']
+                    + (!empty($result['stale']) ? ['stale' => true] : []), JSON_UNESCAPED_UNICODE);
                 break;
             }
             echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);

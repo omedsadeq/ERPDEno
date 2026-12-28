@@ -1014,6 +1014,259 @@ class XrayManager {
         ];
     }
 
+    /** The two states in which a request's payment is still to be decided. */
+    public const UNSETTLED = ['pending_accountant', 'returned_to_accountant'];
+
+    /**
+     * «پەسەندکردنی پارەدان» — the one way a request's payment is decided,
+     * whoever does it: the accountant in the Approval Center
+     * (api/finance-actions.php) or the X-ray department on its own pages
+     * (api/xray-actions.php, by its switch in the settings).
+     *
+     * $in: decision approve_payment|approve_debt; new_amount (a corrected
+     * price), discount_amount + discount_reason, received_amount, paid_at,
+     * note — all optional. The row is locked first and everything is written
+     * together or not at all, so two people pressing at the same moment can
+     * never both book the money.
+     *
+     * @return array{success:bool,message?:string,stale?:bool}
+     */
+    public function settle($requestId, array $in, $userId, $role): array {
+        $requestId = intval($requestId);
+        $note = trim((string)($in['note'] ?? ''));
+        $this->db->beginTransaction();
+        try {
+            $request = $requestId > 0
+                ? $this->db->fetch("SELECT * FROM xray_requests WHERE id = :id FOR UPDATE", ['id' => $requestId])
+                : null;
+            if (!$request || !in_array($request['request_status'], self::UNSETTLED, true)) {
+                $this->db->rollback();
+                return ['success' => false, 'message' => 'پێشتر جێبەجێکراوە', 'stale' => true];
+            }
+            $decision = $in['decision'] ?? '';
+            if (!in_array($decision, ['approve_payment', 'approve_debt'], true)) {
+                throw new InvalidArgumentException('کردارێکی نادروست');
+            }
+
+            // Optional base-amount correction (it resets the discount to 0)
+            $newAmountRaw = trim((string)($in['new_amount'] ?? ''));
+            if ($newAmountRaw !== '') {
+                $newAmount = filter_var($newAmountRaw, FILTER_VALIDATE_FLOAT);
+                if ($newAmount === false || $newAmount < 0) {
+                    throw new InvalidArgumentException('بڕی نادروست');
+                }
+                if (abs($newAmount - (float)$request['amount']) > 0.0001) {
+                    $this->mustSucceed($this->correctAmount($requestId, $newAmount, $userId, $role, $note));
+                }
+            }
+
+            $this->changeDiscount($requestId, $in, $userId);
+
+            // بڕی وەرگیراوە — how much cash was actually taken. It, not the
+            // نەقد/قەرز button, decides the settlement once it is sent:
+            // full → نەقد, nothing → قەرز, anything between → part cash + the
+            // rest as x-ray debt. The button is still honoured when the field
+            // is absent (an older cached page) and whenever there is no money
+            // on the request at all (a free/dont_cash x-ray, where "received
+            // 0" means nothing was owed, not "make it debt").
+            $current = $this->db->fetch("SELECT amount, final_amount FROM xray_requests WHERE id = :id", ['id' => $requestId]);
+            $finalAmount = round((float)($current['final_amount'] ?: $current['amount']), 2);
+            $receivedRaw = trim((string)($in['received_amount'] ?? ''));
+            $received = null;
+            if ($receivedRaw !== '' && $finalAmount > 0.009) {
+                $received = filter_var($receivedRaw, FILTER_VALIDATE_FLOAT);
+                if ($received === false || $received < 0) {
+                    throw new InvalidArgumentException('بڕی وەرگیراوی نادروست');
+                }
+                $received = round((float)$received, 2);
+                if ($received > $finalAmount + 0.009) {
+                    throw new InvalidArgumentException('بڕی وەرگیراو لە کۆی کۆتایی زیاترە');
+                }
+            }
+
+            // «ڕێکەوت و کاتی پارەدان»: the day the patient really paid, when
+            // the approval comes later; empty = now.
+            $paidAt = self::parseMoneyDate($in['paid_at'] ?? '');
+
+            $debt = $this->db->tableExists('patient_xray_debts')
+                ? $this->db->fetch("SELECT * FROM patient_xray_debts WHERE request_id = :id ORDER BY id LIMIT 1 FOR UPDATE", ['id' => $requestId])
+                : null;
+            if ($debt) {
+                $result = $this->settleReturnedDebt($requestId, $debt, $finalAmount, $received, $decision, $userId, $role, $note, $paidAt);
+            } elseif ($received === null) {
+                $result = $decision === 'approve_payment'
+                    ? $this->approvePaymentAndSendToXray($requestId, $userId, $role, $note, $paidAt)
+                    : $this->approveDebtAndSendToXray($requestId, $userId, $role, $note);
+            } elseif ($received >= $finalAmount - 0.009) {
+                $result = $this->approvePaymentAndSendToXray($requestId, $userId, $role, $note, $paidAt);
+            } elseif ($received <= 0.009) {
+                $result = $this->approveDebtAndSendToXray($requestId, $userId, $role, $note);
+            } else {
+                $result = $this->approvePartialAndSendToXray($requestId, $received, $userId, $role, $note, $paidAt);
+            }
+            $this->mustSucceed($result);
+            $this->db->commit();
+            return ['success' => true];
+        } catch (Throwable $e) {
+            $this->db->rollback();
+            return ['success' => false, 'message' => $this->safeMessage($e, 'settle')];
+        }
+    }
+
+    /**
+     * A request that was approved part cash (or as a debt with collections on
+     * it), sent back, and is now approved again. Its debt row and the cash on
+     * it are still there, so «وەرگیراو» is the total taken so far: only what
+     * is new is booked, and nothing already collected is lost or counted twice.
+     */
+    private function settleReturnedDebt($requestId, array $debt, float $final, ?float $received, string $decision, $userId, $role, string $note, ?string $paidAt): array {
+        $before = round((float)($this->db->fetch(
+            "SELECT COALESCE(SUM(amount), 0) AS s FROM xray_debt_payments WHERE debt_id = :d", ['d' => (int)$debt['id']]
+        )['s'] ?? 0), 2);
+        if ($received === null) {
+            $received = $decision === 'approve_payment' ? $final : $before;
+        }
+        if ($received < $before - 0.009) {
+            throw new InvalidArgumentException('پێشتر ' . number_format($before) . ' لەم ئێکسڕەیە وەرگیراوە — بڕی وەرگیراو نابێت لەوە کەمتر بێت');
+        }
+        $now = date('Y-m-d H:i:s');
+        if ($received - $before > 0.009) {
+            $this->db->insert('xray_debt_payments', [
+                'debt_id'        => (int)$debt['id'],
+                'amount'         => round($received - $before, 2),
+                'payment_method' => 'cash',
+                'received_by'    => $userId,
+                'notes'          => 'وەرگیراو لە کاتی پەسەندکردن' . ($note !== '' ? ' — ' . $note : ''),
+                'created_at'     => $paidAt ?: $now,
+            ]);
+        }
+        $remaining = round(max(0, $final - $received), 2);
+        $this->db->update('patient_xray_debts', [
+            'amount'           => $final,
+            'remaining_amount' => $remaining,
+            'status'           => $remaining <= 0.009 ? 'paid' : ($received > 0.009 ? 'partial' : 'pending'),
+        ], 'id = :id', ['id' => (int)$debt['id']]);
+        return $remaining <= 0.009
+            ? $this->approvePaymentAndSendToXray($requestId, $userId, $role, $note, $paidAt)
+            : $this->approveDebtAndSendToXray($requestId, $userId, $role, $note);
+    }
+
+    /** Cash collected so far on each request that has a debt row: [request_id => sum]. */
+    public function collectedOnDebts(array $requestIds): array {
+        $ids = array_values(array_filter(array_map('intval', $requestIds)));
+        if (!$ids || !$this->db->tableExists('patient_xray_debts') || !$this->db->tableExists('xray_debt_payments')) {
+            return [];
+        }
+        $rows = $this->db->fetchAll(
+            "SELECT d.request_id, COALESCE(SUM(p.amount), 0) AS collected
+             FROM patient_xray_debts d LEFT JOIN xray_debt_payments p ON p.debt_id = d.id
+             WHERE d.request_id IN (" . implode(',', $ids) . ") GROUP BY d.request_id"
+        );
+        return array_map('floatval', array_column($rows, 'collected', 'request_id'));
+    }
+
+    /**
+     * «داشکاندن» alone, on a request whose payment is not decided yet: the
+     * X-ray department may write it even where only the accountant approves.
+     */
+    public function discountUnsettled($requestId, array $in, $userId): array {
+        $requestId = intval($requestId);
+        $this->db->beginTransaction();
+        try {
+            $request = $this->db->fetch("SELECT request_status FROM xray_requests WHERE id = :id FOR UPDATE", ['id' => $requestId]);
+            if (!$request || !in_array($request['request_status'], self::UNSETTLED, true)) {
+                $this->db->rollback();
+                return ['success' => false, 'message' => 'پێشتر جێبەجێکراوە', 'stale' => true];
+            }
+            $this->changeDiscount($requestId, $in, $userId);
+            $this->db->commit();
+            return ['success' => true];
+        } catch (Throwable $e) {
+            $this->db->rollback();
+            return ['success' => false, 'message' => $this->safeMessage($e, 'discountUnsettled')];
+        }
+    }
+
+    /**
+     * The form PREFILLS داشکاندن with the stored discount, so only a real
+     * change writes, and typing 0 over an existing discount removes it. Read
+     * after any price correction, which resets the discount to 0.
+     */
+    private function changeDiscount(int $requestId, array $in, $userId): void {
+        $raw = trim((string)($in['discount_amount'] ?? ''));
+        if ($raw === '') {
+            return;
+        }
+        $discount = filter_var($raw, FILTER_VALIDATE_FLOAT);
+        if ($discount === false || $discount < 0) {
+            throw new InvalidArgumentException('داشکاندنی نادروست');
+        }
+        $stored = (float)($this->db->fetch(
+            "SELECT discount_amount FROM xray_requests WHERE id = :id", ['id' => $requestId]
+        )['discount_amount'] ?? 0);
+        if (abs($discount - $stored) > 0.0001) {
+            $this->mustSucceed($this->applyDiscount($requestId, $discount, trim((string)($in['discount_reason'] ?? '')), $userId));
+        }
+    }
+
+    /**
+     * «هەڵوەشاندنەوە»ی وەسڵ, by whoever may (Auth::canRemoveXray). The row is
+     * never deleted: it becomes «هەڵوەشاوە» with the reason, and any money or
+     * debt it had booked is taken back with its values kept in the audit log
+     * (ApprovalReversal, the same as the Approval Center's سڕینەوە).
+     */
+    public function removeRequest($requestId, $userId, $role, $reason): array {
+        require_once __DIR__ . '/AuditLog.php';
+        require_once __DIR__ . '/ApprovalReversal.php';
+        $requestId = intval($requestId);
+        $reason = trim((string)$reason);
+        if ($reason === '') {
+            return ['success' => false, 'message' => 'هۆکاری هەڵوەشاندنەوە پێویستە'];
+        }
+        $this->db->beginTransaction();
+        try {
+            $r = $this->db->fetch("SELECT * FROM xray_requests WHERE id = :id FOR UPDATE", ['id' => $requestId]);
+            if (!$r) {
+                throw new RuntimeException('داواکاری نەدۆزرایەوە');
+            }
+            if ($r['request_status'] === 'cancelled') {
+                $this->db->rollback();
+                return ['success' => false, 'message' => 'پێشتر هەڵوەشێنراوەتەوە', 'stale' => true];
+            }
+            if (!empty($r['accountant_approved_at']) && $r['request_status'] !== 'pending_accountant') {
+                $this->mustSucceed((new ApprovalReversal())->remove('xray', $requestId, (int)$userId, $reason));
+            } else {
+                // Never approved (still waiting, or free of charge): no money
+                // was booked, so only its status changes.
+                $this->mustSucceed($this->cancelWorkflowRequest($requestId, $userId, $role, $reason));
+                AuditLog::log('xray_request_cancelled', 'xray_requests', $requestId, $r,
+                    ['request_status' => 'cancelled', 'reason' => $reason], (int)$userId);
+            }
+            $this->db->commit();
+            return ['success' => true];
+        } catch (Throwable $e) {
+            $this->db->rollback();
+            return ['success' => false, 'message' => $this->safeMessage($e, 'removeRequest')];
+        }
+    }
+
+    /** One step of a larger write failed → stop, so the whole of it is undone. */
+    private function mustSucceed($result): void {
+        if (empty($result['success'])) {
+            throw new RuntimeException($result['message'] ?? 'کردارەکە جێبەجێ نەکرا');
+        }
+    }
+
+    /** Our own messages are Kurdish and safe to show; a database error is logged instead. */
+    private function safeMessage(Throwable $e, string $where): string {
+        if (!($e instanceof PDOException) && ($e instanceof RuntimeException || $e instanceof InvalidArgumentException)
+            && strpos($e->getMessage(), 'SQLSTATE') === false) {
+            return $e->getMessage();
+        }
+        error_log("XrayManager::{$where} failed: " . $e->getMessage());
+        return 'هەڵەیەک ڕوویدا، دووبارە هەوڵبدەرەوە';
+    }
+
     public function sendAgainToXray($requestId, $userId, $role, $note = '') {
         $now = date('Y-m-d H:i:s');
         return $this->transitionWorkflow($requestId, 'pending_xray', null, 'sent_to_xray', $note, $userId, $role, [

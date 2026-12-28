@@ -74,6 +74,50 @@ class Settings
     /** Comma-separated users.id of the doctors allowed to call while restricted. */
     const WAITING_CALL_DOCTOR_IDS = 'waiting_call_doctor_ids';
 
+    /**
+     * The X-ray section's own switches («ڕێکخستنەکان ← ئێکسڕەی»). A clinic
+     * without the rows keeps the older rules; database/migrations/
+     * 2026_12_31_xray_staff_options.sql turns the four on.
+     *
+     * DISCOUNT_STAFF_ONLY: داشکاندن on an X-ray is given by the X-ray
+     *   department, the accountant and the admin only; a doctor's request goes
+     *   out at the price list's figure.
+     * STAFF_SETTLE: the X-ray department may approve the payment of a request
+     *   itself (نەقد، بەشێک نەقد، قەرز), beside the accountant.
+     * STAFF_REMOVE: the X-ray department may cancel any request, an approved
+     *   one included: its money is reversed and the row stays as «هەڵوەشاوە».
+     * CBCT_AREAS: a CBCT is asked for by the machine's five areas, not by
+     *   tooth numbers (classes/CbctAreas.php).
+     */
+    const XRAY_DISCOUNT_STAFF_ONLY = 'xray_discount_staff_only';
+    const XRAY_STAFF_SETTLE = 'xray_staff_settle';
+    const XRAY_STAFF_REMOVE = 'xray_staff_remove';
+    const XRAY_CBCT_AREAS = 'xray_cbct_areas';
+    const XRAY_SWITCHES = [
+        self::XRAY_DISCOUNT_STAFF_ONLY, self::XRAY_STAFF_SETTLE,
+        self::XRAY_STAFF_REMOVE, self::XRAY_CBCT_AREAS,
+    ];
+
+    /**
+     * How the five CBCT areas behave — chosen by the X-ray department itself
+     * on xray/cbct-options.php. The first value of each is what a clinic has
+     * until somebody chooses.
+     *
+     * ORDER: which side is drawn on the left of the row, so the form, the
+     *   request page and the printed sheet look like the machine's own screen.
+     * JAW: whether سەرەوە / خوارەوە is asked beside the areas.
+     * PRICE: the segment (and so the price) is picked by hand, or follows the
+     *   number of areas (CbctAreas::segment).
+     */
+    const XRAY_CBCT_ORDER = 'xray_cbct_order';
+    const XRAY_CBCT_JAW = 'xray_cbct_jaw';
+    const XRAY_CBCT_PRICE = 'xray_cbct_price';
+    const XRAY_CBCT_CHOICES = [
+        self::XRAY_CBCT_ORDER => ['left', 'right'],
+        self::XRAY_CBCT_JAW   => ['ask', 'none'],
+        self::XRAY_CBCT_PRICE => ['segment', 'areas'],
+    ];
+
     /** @var array<string,string>|null all rows, loaded once per request */
     private static $cache = null;
 
@@ -155,6 +199,14 @@ class Settings
     }
 
     // ── Named policy accessors ────────────────────────────────────────
+
+    /** One of XRAY_CBCT_CHOICES; anything unknown reads as its first value. */
+    public static function cbctChoice(string $key): string
+    {
+        $allowed = self::XRAY_CBCT_CHOICES[$key];
+        $value = self::get($key);
+        return in_array($value, $allowed, true) ? $value : $allowed[0];
+    }
 
     /**
      * Transition switch (default ON).
