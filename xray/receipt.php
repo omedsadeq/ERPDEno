@@ -143,64 +143,23 @@ try {
     // Collection detail is a nicety on this form — never let it stop the print.
 }
 
-// Check if mPDF is available
+// The PDF has its own layout: this page is written for a browser, and mPDF does
+// not know display:table, flex or ::after — it gave every line of the form a
+// page of its own (some 1,400 pages for one sheet).
 $usePdf = file_exists(__DIR__ . '/../vendor/autoload.php');
 
 if ($usePdf && isset($_GET['pdf'])) {
-    require_once __DIR__ . '/../vendor/autoload.php';
-
-    // Register the NRT app font (fonts/NRT Font/) — same setup as InvoicePdfService
-    $defaultFontConfig = (new \Mpdf\Config\FontVariables())->getDefaults();
-    $defaultConfig = (new \Mpdf\Config\ConfigVariables())->getDefaults();
-
-    $mpdf = new \Mpdf\Mpdf([
-        'mode' => 'utf-8',
-        'format' => 'A5',
-        'margin_left' => 10,
-        'margin_right' => 10,
-        'margin_top' => 10,
-        'margin_bottom' => 10,
-        'default_font' => 'nrt',
-        'fontDir' => array_merge($defaultConfig['fontDir'], [
-            __DIR__ . '/../fonts/NRT Font',
-        ]),
-        'fontdata' => $defaultFontConfig['fontdata'] + [
-            'nrt' => [
-                'R' => 'NRT-Reg.ttf',
-                'useOTL' => 0xFF,
-                'useKashida' => 75,
-            ],
-        ],
-    ]);
-
-    $mpdf->SetDirectionality('rtl');
-    $mpdf->WriteHTML(generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone, $clinicPhone2, $clinicPhone3, $clinicAddress, $patientAge, true, $nextAppointment));
-
-    $filename = 'XRay_' . $request['request_number'] . '.pdf';
-    $mpdf->Output($filename, 'I');
+    require_once __DIR__ . '/_receipt_pdf.php';
+    xrayReceiptPdf($request, xrayReceiptFigures($request), $patientAge, $nextAppointment)
+        ->Output('XRay_' . $request['request_number'] . '.pdf', 'I');
     exit;
 }
 
-// HTML version for printing
-function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone, $clinicPhone2, $clinicPhone3, $clinicAddress, $patientAge, $isPdf = false, $nextAppointment = null) {
-    // One plain block line (no flex/grid) so the ?pdf=1 path renders it too.
-    $nextApptHtml = '';
-    if (!empty($nextAppointment)) {
-        $nextApptHtml = '<div class="next-appt">مەوعیدی داهاتوو : <strong>'
-            . htmlspecialchars($nextAppointment['day'])
-            . ' <span dir="ltr">' . htmlspecialchars($nextAppointment['date_display']) . '</span>'
-            . ' — کاتژمێر <span dir="ltr">' . htmlspecialchars($nextAppointment['time']) . '</span></strong>'
-            . (!empty($nextAppointment['doctor_name']) ? ' — ' . htmlspecialchars($nextAppointment['doctor_name']) : '')
-            . '</div>';
-    }
-
-    $logoPath = htmlspecialchars($isPdf ? Branding::logoPath() : Branding::logoUrl());
-    $phonesLine = implode(' - ', array_map('htmlspecialchars', array_filter([$clinicPhone, $clinicPhone2, $clinicPhone3], 'strlen')));
-    $socialsHtml = '';
-    foreach (Branding::socials() as $icon => $handle) {
-        $socialsHtml .= '<span class="footer-item">' . $icon . ' ' . htmlspecialchars($handle) . '</span>';
-    }
-
+/**
+ * What the sheet says, worked out once: the printed page below and the PDF
+ * (_receipt_pdf.php) both draw from here, so the two can never disagree.
+ */
+function xrayReceiptFigures(array $request): array {
     // Both tooth fields feed the one cross — the doctor may have used the
     // periapical chart, the Determine chart, or both.
     $teethQuadrants = groupTeethByQuadrant([
@@ -221,13 +180,11 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
     // the patient block (who sent this patient), and again on the signature
     // line at the bottom (who signs for it).
     $doctorName = trim((string)($request['requested_by_name'] ?? ''));
-    $doctorTop = $doctorName !== '' ? htmlspecialchars($doctorName) : '........';
 
     // XrayManager::getById() carries the patient's number as patient_phone.
     // The x-ray room calls the patient in from it, and the accountant calls
     // back on an unpaid sheet — a dotted blank when the file has no number.
-    $patientPhoneRaw = trim((string)($request['patient_phone'] ?? ''));
-    $patientPhone = $patientPhoneRaw !== '' ? htmlspecialchars($patientPhoneRaw) : '........';
+    $patientPhone = trim((string)($request['patient_phone'] ?? ''));
 
     $paymentType = $request['payment_type'] ?? '';
     $paymentStatus = $request['payment_status'] ?? '';
@@ -310,35 +267,80 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
     } else {
         $paymentMode = 'cash';
     }
+
+    // The headline figure must be the one its own label names, or the sheet
+    // contradicts the breakdown printed directly underneath it:
+    //   پارەی قەرز    → what is still owed
+    //   بڕی وەرگیراو  → what actually came in (on a part-cash settlement
+    //                   that is the part taken, not the whole fee)
+    //   بڕی پارە      → nothing collected yet, so just the fee
+    if ($paymentMode === 'debt') {
+        $amountLabel = 'پارەی قەرز';
+        $amountValue = $remainingAmount > 0.009 ? $remainingAmount : $printedAmount;
+    } elseif ($receivedAmount > 0.009) {
+        $amountLabel = 'بڕی وەرگیراو';
+        $amountValue = $receivedAmount;
+    } else {
+        $amountLabel = 'بڕی پارە';
+        $amountValue = $printedAmount;
+    }
+
+    return [
+        'teethQuadrants'  => $teethQuadrants,
+        'cbctAreas'       => $cbctAreas,
+        'hasChartTeeth'   => $hasChartTeeth,
+        'doctorName'      => $doctorName,
+        'patientPhone'    => $patientPhone,
+        'paymentMode'     => $paymentMode, // cash | debt | free
+        'printedAmount'   => $printedAmount,
+        'grossAmount'     => $grossAmount,
+        'discountAmount'  => $discountAmount,
+        'receivedAmount'  => $receivedAmount,
+        'remainingAmount' => $remainingAmount,
+        'amountLabel'     => $amountLabel,
+        'amountValue'     => $amountValue,
+    ];
+}
+
+// HTML version for printing
+function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone, $clinicPhone2, $clinicPhone3, $clinicAddress, $patientAge, $nextAppointment = null) {
+    $nextApptHtml = '';
+    if (!empty($nextAppointment)) {
+        $nextApptHtml = '<div class="next-appt">مەوعیدی داهاتوو : <strong>'
+            . htmlspecialchars($nextAppointment['day'])
+            . ' <span dir="ltr">' . htmlspecialchars($nextAppointment['date_display']) . '</span>'
+            . ' — کاتژمێر <span dir="ltr">' . htmlspecialchars($nextAppointment['time']) . '</span></strong>'
+            . (!empty($nextAppointment['doctor_name']) ? ' — ' . htmlspecialchars($nextAppointment['doctor_name']) : '')
+            . '</div>';
+    }
+
+    $logoPath = htmlspecialchars(Branding::logoUrl());
+    $phonesLine = implode(' - ', array_map('htmlspecialchars', array_filter([$clinicPhone, $clinicPhone2, $clinicPhone3], 'strlen')));
+    $socialsHtml = '';
+    foreach (Branding::socials() as $icon => $handle) {
+        $socialsHtml .= '<span class="footer-item">' . $icon . ' ' . htmlspecialchars($handle) . '</span>';
+    }
+
+    [
+        'teethQuadrants' => $teethQuadrants, 'cbctAreas' => $cbctAreas, 'hasChartTeeth' => $hasChartTeeth,
+        'doctorName' => $doctorName, 'patientPhone' => $patientPhone, 'paymentMode' => $paymentMode,
+        'printedAmount' => $printedAmount, 'grossAmount' => $grossAmount, 'discountAmount' => $discountAmount,
+        'receivedAmount' => $receivedAmount, 'remainingAmount' => $remainingAmount,
+        'amountLabel' => $amountLabel, 'amountValue' => $amountValue,
+    ] = xrayReceiptFigures($request);
     $isFreeOfCharge = ($paymentMode === 'free');
+    $doctorTop = $doctorName !== '' ? htmlspecialchars($doctorName) : '........';
+    $patientPhone = $patientPhone !== '' ? htmlspecialchars($patientPhone) : '........';
 
     // One labelled headline figure, named for what the money actually is: cash
     // taken at the counter ("بڕی وەرگیراو") or an amount the patient still owes
     // ("پارەی قەرز"), then the full breakdown the accountant settles with —
     // کۆی گشتی، داشکاندن، بڕی وەرگیراوە، ماوە. A free request prints no figure.
-    // Plain block divs on purpose: this markup also has to render through mPDF
-    // on the ?pdf=1 path, which is why there is no flex/grid here.
     $amountHtml = '';
     if ($isFreeOfCharge) {
         $amountHtml = '<div class="amount-box is-free"><div class="amount-label">بێ بەرامبەر</div></div>';
     } elseif ($printedAmount > 0) {
-        // The headline figure must be the one its own label names, or the sheet
-        // contradicts the breakdown printed directly underneath it:
-        //   پارەی قەرز    → what is still owed
-        //   بڕی وەرگیراو  → what actually came in (on a part-cash settlement
-        //                   that is the part taken, not the whole fee)
-        //   بڕی پارە      → nothing collected yet, so just the fee
         $isDebt = ($paymentMode === 'debt');
-        if ($isDebt) {
-            $amountLabel = 'پارەی قەرز';
-            $amountValue = $remainingAmount > 0.009 ? $remainingAmount : $printedAmount;
-        } elseif ($receivedAmount > 0.009) {
-            $amountLabel = 'بڕی وەرگیراو';
-            $amountValue = $receivedAmount;
-        } else {
-            $amountLabel = 'بڕی پارە';
-            $amountValue = $printedAmount;
-        }
         $amountHtml = '<div class="amount-box' . ($isDebt ? ' is-debt' : '') . '">'
             . '<div class="amount-label">' . $amountLabel . '</div>'
             . '<div class="amount-value">' . number_format($amountValue) . ' <small>IQD</small></div>'
@@ -651,9 +653,7 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
             }
             /* The one figure on this sheet the patient and the cashier both
                look for. It is labelled for what it IS — money received vs
-               money owed — so a debt form can never be read as a paid one.
-               Plain block divs, not inline-block: the same markup has to come
-               out right through mPDF on the ?pdf=1 path. */
+               money owed — so a debt form can never be read as a paid one. */
             .amount-box {
                 padding: 3px 7px;
                 border: 1px solid #6a5a8e;
@@ -685,9 +685,7 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
             }
             /* کۆی گشتی / داشکاندن / بڕی وەرگیراوە / ماوە — a 2x2 table rather
                than four stacked lines, so the whole settlement fits under the
-               headline figure without pushing the A5 sheet over a page. A real
-               <table> because mPDF lays these out reliably and flex/grid do
-               not. */
+               headline figure without pushing the A5 sheet over a page. */
             .amount-breakdown {
                 width: 100%;
                 margin-top: 2px;
@@ -901,9 +899,7 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
                                      of the page, Right on the right. The table is
                                      forced to LTR so the RTL page cannot swap the two
                                      sides and hand the x-ray room a mirror image. The
-                                     dividing lines are cell borders rather than the
-                                     old absolutely-positioned divs, which also gives
-                                     mPDF something it can draw on the ?pdf=1 path.
+                                     dividing lines are cell borders.
                                      A CBCT by area prints its areas instead. -->
                                 ' . ($cbctAreas ? CbctAreas::html($cbctAreas) : '<table class="determine-box">
                                     <tr>
@@ -1033,7 +1029,7 @@ function generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone,
 }
 
 // Output HTML version
-echo generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone, $clinicPhone2, $clinicPhone3, $clinicAddress, $patientAge, false, $nextAppointment);
+echo generateReceiptHtml($request, $clinicName, $clinicNameEn, $clinicPhone, $clinicPhone2, $clinicPhone3, $clinicAddress, $patientAge, $nextAppointment);
 ?>
 <?php if ($isEmbedded): ?>
 <!-- Embedded in another page's print dialog: no toolbar (the dialog has one)
