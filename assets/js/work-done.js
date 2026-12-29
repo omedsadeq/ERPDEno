@@ -54,8 +54,11 @@ const WorkDone = (function () {
         pill.classList.toggle('is-done', all);
         pill.classList.toggle('is-part', d.n > 0 && !all);
         if (pill.tagName === 'BUTTON') pill.setAttribute('aria-pressed', all ? 'true' : (d.n ? 'mixed' : 'false'));
-        pill.querySelector('.wd-label').innerHTML = all ? 'تەواو بوو' : (d.n ? `<bdi>${d.n}/${d.of}</bdi> تەواو` : 'تەواو بوو؟');
         const last = list.filter(t => t.done_at).sort((a, b) => (a.done_at < b.done_at ? 1 : -1))[0];
+        // the day it was marked is written beside «تەواو بوو» (cases/partials/work_rows.php draws the same)
+        pill.querySelector('.wd-label').innerHTML = all
+            ? 'تەواو بوو' + (last ? ` <bdi class="wd-day">${day(last)}</bdi>` : '')
+            : (d.n ? `<bdi>${d.n}/${d.of}</bdi> تەواو` : 'تەواو بوو؟');
         pill.title = last ? 'تەواو بوو — ' + [day(last), last.done_by_name].filter(Boolean).join(' · ') : 'ئەم ئیشە تەواو بوو';
     }
 

@@ -19,6 +19,7 @@ require_once __DIR__ . '/../classes/InvoiceCorrection.php';
 require_once __DIR__ . '/../classes/AccountingLedger.php';
 require_once __DIR__ . '/../classes/IncomeColumn.php';
 require_once __DIR__ . '/../classes/Settings.php';
+require_once __DIR__ . '/../classes/WorkRepeat.php';
 require_once __DIR__ . '/../includes/work-tray.php';
 
 $auth = new Auth();
@@ -630,6 +631,57 @@ function case_view_fail($caseId, $message, $dialog = null) {
     exit;
 }
 
+/**
+ * ئیشی دووبارە: work this case already holds on another receipt is not added
+ * straight away — the doctor is asked «هەمان ئیشە یان ئیشێکی نوێیە؟»
+ * (classes/WorkRepeat.php says what the same work is). An AJAX caller gets
+ * {repeat: …}; a plain form is kept in the session and asked about when the
+ * page comes back, by the same dialog. «ئیشێکی نوێیە» posts the same fields
+ * again with confirm_repeat=1.
+ *
+ * It runs BEFORE the receipt is resolved, so a «no» never leaves an empty
+ * receipt behind.
+ */
+function case_view_repeat_guard($caseId, array $items) {
+    global $caseInvoice;
+    if (!empty($_POST['confirm_repeat'])) {
+        return;
+    }
+    $posted = intval($_POST['invoice_id'] ?? 0);
+    $target = ($posted > 0 && $caseInvoice->getEditableDraft($caseId, $posted))
+        ? $posted
+        : (int)$caseInvoice->activeDraftId($caseId);
+    $earlier = WorkRepeat::earlier((int)$caseId, $items, $target);
+    if (!$earlier) {
+        return;
+    }
+    $message = 'ئەم ئیشە پێشتر لەم کەیسەدا تۆمار کراوە';
+    if (($_POST['ajax'] ?? '') === '1') {
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['success' => false, 'message' => $message, 'repeat' => ['earlier' => $earlier]], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    // name=value pairs exactly as they were posted (items[0][treatment_id]=…)
+    $fields = [];
+    foreach (explode('&', http_build_query(array_diff_key($_POST, ['csrf_token' => 1]))) as $pair) {
+        if ($pair !== '') {
+            $kv = array_pad(explode('=', $pair, 2), 2, '');
+            $fields[] = [urldecode($kv[0]), urldecode($kv[1])];
+        }
+    }
+    $_SESSION['case_repeat_ask'] = ['case_id' => (int)$caseId, 'fields' => $fields, 'earlier' => $earlier];
+    header('Location: ' . APP_URL . '/cases/view.php?id=' . $caseId . '&tab=treatments');
+    exit;
+}
+
+/** After «ئیشێکی نوێیە»: the rows just added that do repeat earlier work say who answered. */
+function case_view_repeat_confirmed($caseId, array $newIds) {
+    global $currentUser;
+    if (!empty($_POST['confirm_repeat'])) {
+        WorkRepeat::confirm((int)$caseId, $newIds, (int)$currentUser['id']);
+    }
+}
+
 // Valid FDI tooth numbers:
 //   permanent — 11-18, 21-28, 31-38, 41-48 (quadrants 1-4, positions 1-8)
 //   primary   — 51-55, 61-65, 71-75, 81-85 (quadrants 5-8, positions 1-5)
@@ -704,7 +756,7 @@ function case_view_live_revision($caseId, array $treatments, array $financial, a
 // Fresh chart + totals snapshot for AJAX mutations, so the client can update
 // the page in place. Success responses always exit here.
 function case_view_ajax_success($caseManager, $caseId, $extra = []) {
-    global $pendingOrRejectedPlan, $caseInvoice;
+    global $pendingOrRejectedPlan, $caseInvoice, $paymentManager;
     $freshCase = $caseManager->getById($caseId);
     $freshTreatments = $caseManager->getTreatments($caseId);
     $financial = (new AccountingLedger())->getSummary($caseId);
@@ -741,6 +793,10 @@ function case_view_ajax_success($caseManager, $caseId, $extra = []) {
         }
     }
 
+    // So does the table of the whole case's work: the client keeps showing
+    // whichever of the two it is on.
+    $extra['all_html'] = render_all_work_pane($freshCase, $freshTabs, $freshTreatments, $paymentManager->getByCase($caseId));
+
     // The strip always travels with the response: a receipt created by this very
     // mutation needs its button, and a tab sent/paid elsewhere needs its icon.
     $extra['tabs_html'] = render_visit_tab_bar($freshTabs, (int)($extra['invoice_id'] ?? 0), $freshCase['status'], $todayTab);
@@ -761,6 +817,18 @@ function case_view_ajax_success($caseManager, $caseId, $extra = []) {
         'service_treatments' => build_service_treatment_rows($freshTreatments)
     ], $extra), JSON_UNESCAPED_UNICODE);
     exit;
+}
+
+/**
+ * «هەموو ئیشەکان» (tab -1): the work of every receipt that is with the
+ * accountant, in one table — cases/partials/all_work_pane.php. The page and
+ * every AJAX answer (all_html) draw it here, so the two can never drift.
+ */
+function render_all_work_pane($case, array $allWorkTabs, array $allWorkRows, array $allWorkPayments, $allWorkHidden = false) {
+    global $canMarkWorkDone, $dentalChart, $palmerNumbers, $isDoctor;
+    ob_start();
+    include __DIR__ . '/partials/all_work_pane.php';
+    return ob_get_clean();
 }
 
 /**
@@ -841,15 +909,18 @@ function case_view_sort_invoice_tabs(array $tabs) {
  * work sits on a tab that has no button.
  */
 function render_visit_tab_bar(array $invoiceTabs, $activeInvoiceId, $caseStatus, $todayTab = false) {
-    ob_start();
-    if ($todayTab): ?>
-        <?php // «ئەمڕۆ»: no receipt is open for today yet — the first work added here makes it ?>
-        <button type="button" class="vt-tab vt-tab--today<?= (int)$activeInvoiceId === 0 ? ' is-active' : '' ?>"
-                data-invoice-tab="0" onclick="switchVisitTab(0)" title="ئیشی ئەمڕۆ — وەسڵەکە خۆی دروست دەبێت">
-            <span class="vt-tab-date"><i class="fas fa-sun"></i> ئەمڕۆ</span>
-            <span class="vt-tab-no">وەسڵی نوێ</span>
+    ob_start(); ?>
+        <?php // «هەموو ئیشەکان» (-1): the whole case in one table, and where new work is
+              // added. data-today: no receipt is open for today yet — the first work
+              // added makes it, as «ئەمڕۆ» used to. The page keeps its own tab marked
+              // (markVisitTab), whichever receipt this answer was about. ?>
+        <button type="button" class="vt-tab vt-tab--all<?= (int)$activeInvoiceId <= 0 ? ' is-active' : '' ?>"
+                data-invoice-tab="-1"<?= $todayTab ? ' data-today="1"' : '' ?> onclick="switchVisitTab(-1)"
+                title="هەموو ئیشەکانی ئەم کەیسە لە یەک خشتەدا — ئیشی نوێش لێرە زیاد دەکرێت">
+            <span class="vt-tab-date"><i class="fas fa-list-check"></i> هەموو ئیشەکان</span>
+            <span class="vt-tab-no"><?= count($invoiceTabs) ?> وەسڵ</span>
         </button>
-    <?php endif;
+    <?php
     foreach ($invoiceTabs as $tab): $tid = (int)$tab['id'];
         // a receipt left unsent from an earlier day: say so, so it is not forgotten
         $staleDraft = $tab['status'] === 'draft' && $tab['work_date'] < date('Y-m-d'); ?>
@@ -1094,6 +1165,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             'notes' => trim($_POST['notes'] ?? ''),
             'performed_by' => $currentUser['id']
         ];
+        case_view_repeat_guard($caseId, [$data]);
         list($targetInvoiceId, $targetPerformed) = $resolve_target_draft();
         if ($targetInvoiceId) {
             $data['invoice_id'] = $targetInvoiceId;
@@ -1102,6 +1174,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         $result = $caseManager->addTreatment($caseId, $data);
         if ($result['success']) {
             if ($targetInvoiceId) { $caseInvoice->recomputeTotal($targetInvoiceId); }
+            case_view_repeat_confirmed($caseId, [$result['treatment_id']]);
             if (($_POST['ajax'] ?? '') === '1') {
                 case_view_ajax_success($caseManager, $caseId, ['treatment_id' => $result['treatment_id'], 'invoice_id' => $targetInvoiceId]);
             }
@@ -1148,6 +1221,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         }
         $rowQuantities = CaseManager::splitBulkQuantity($treatmentData['quantity'], $toothCount);
         $remainingDiscount = round((float)$treatmentData['discount'], 2);
+        case_view_repeat_guard($caseId, array_map(function ($tooth) use ($treatmentData) {
+            return ['treatment_id' => $treatmentData['treatment_id'], 'treatment_name' => $treatmentData['treatment_name'],
+                    'tooth_number' => $tooth, 'arch_type' => 'none'];
+        }, $toothNumbers));
         list($targetInvoiceId, $targetPerformed) = $resolve_target_draft();
         if ($targetInvoiceId) {
             $treatmentData['invoice_id'] = $targetInvoiceId;
@@ -1157,6 +1234,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         $db->beginTransaction();
         $successCount = 0;
         $failMessage = '';
+        $bulkNewIds = [];
         foreach ($toothNumbers as $toothIndex => $toothNumber) {
             $rowQuantity = $rowQuantities[$toothIndex];
             // Discount is also a group total. Allocate it by quantity and let
@@ -1174,6 +1252,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
             $result = $caseManager->addTreatment($caseId, $data);
             if ($result['success']) {
                 $successCount++;
+                $bulkNewIds[] = $result['treatment_id'];
             } else {
                 $failMessage = $result['message'] ?? '';
                 break;
@@ -1183,6 +1262,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         if ($successCount === count($toothNumbers)) {
             $db->commit();
             if ($targetInvoiceId) { $caseInvoice->recomputeTotal($targetInvoiceId); }
+            case_view_repeat_confirmed($caseId, $bulkNewIds);
             if (($_POST['ajax'] ?? '') === '1') {
                 case_view_ajax_success($caseManager, $caseId, ['added' => $successCount, 'invoice_id' => $targetInvoiceId]);
             }
@@ -1253,8 +1333,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 case_view_fail($caseId, 'ناوی چارەسەر پێویستە', 'archTreatmentDialog');
             }
         }
+        $archAsked = [];
+        foreach ($archItems as $it) {
+            foreach ($archType === 'both' ? ['upper', 'lower'] : [$archType] as $oneArch) {
+                $archAsked[] = ['treatment_id' => $it['treatment_id'], 'treatment_name' => $it['treatment_name'],
+                                'tooth_number' => null, 'arch_type' => $oneArch];
+            }
+        }
+        case_view_repeat_guard($caseId, $archAsked);
         list($targetInvoiceId, $targetPerformed) = $resolve_target_draft();
         $result = ['success' => true, 'count' => 0];
+        $archNewIds = [];
         $db->beginTransaction();
         foreach ($archItems as $it) {
             $treatmentData = $it + [
@@ -1273,10 +1362,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                 case_view_fail($caseId, ($added['message'] ?? '') ?: 'زیادکردنی ' . $it['treatment_name'] . ' سەرنەکەوت', 'archTreatmentDialog');
             }
             $result['count'] += (int)($added['count'] ?? 0);
+            $archNewIds = array_merge($archNewIds, (array)($added['treatment_ids'] ?? []));
         }
         $db->commit();
         if ($result['success']) {
             if ($targetInvoiceId) { $caseInvoice->recomputeTotal($targetInvoiceId); }
+            case_view_repeat_confirmed($caseId, $archNewIds);
             // Update the case's selected_arch if it's an arch-type case
             if ($case['scope_type'] === 'arch') {
                 $currentArch = $case['selected_arch'];
@@ -1552,7 +1643,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         if (empty($res['success'])) {
             case_view_fail($caseId, $res['message'] ?? 'دروستکردنی وەسڵ سەرنەکەوت');
         }
-        header('Location: ' . APP_URL . '/cases/view.php?id=' . $caseId . '&tab=treatments&inv=' . (int)$res['invoice_id']);
+        // It opens under the table of the earlier work («هەموو ئیشەکان»), not alone.
+        header('Location: ' . APP_URL . '/cases/view.php?id=' . $caseId . '&tab=treatments');
         exit;
 
     } elseif ($action === 'set_invoice_doctor') {
@@ -1622,58 +1714,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         exit;
 
     } elseif ($action === 'set_case_historical') {
-        // Mark (or unmark) a case as کۆن — work done before this system. Only
-        // while no receipt of it has reached the accountant: after that the
-        // money on it is accounting's document.
-        $makeHistorical = ($_POST['is_historical'] ?? '0') === '1';
-        $historicalDate = trim((string)($_POST['historical_date'] ?? ''));
-        if ($makeHistorical) {
-            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $historicalDate) || strtotime($historicalDate) === false) {
-                case_view_fail($caseId, 'بەرواری کەیسی کۆن دیاری بکە');
-            }
-            if ($historicalDate > date('Y-m-d')) {
-                case_view_fail($caseId, 'بەرواری کەیسی کۆن ناتوانێت لە داهاتوودا بێت');
-            }
-        }
-        $lockedInvoice = $db->fetch(
-            "SELECT id FROM case_invoices WHERE case_id = :cid AND accounting_status NOT IN ('draft','returned','cancelled') LIMIT 1",
-            ['cid' => $caseId]
+        // Mark (or unmark) a case as کۆن — work done before this system — so
+        // its receipts may carry دراوی پێشوو. After a receipt has reached the
+        // accountant only the people who answer for the money may still switch
+        // (or anyone, where the clinic lets دراوی پێشوو change on such a
+        // receipt anyway). The rules are CaseManager::setHistorical's.
+        $saved = $caseManager->setHistorical(
+            $caseId,
+            ($_POST['is_historical'] ?? '0') === '1',
+            $_POST['historical_date'] ?? '',
+            (int)$currentUser['id'],
+            $isAdmin || $isAccountant || Settings::priorPaidOnLockedInvoices()
         );
-        if ($lockedInvoice) {
-            case_view_fail($caseId, 'وەسڵی ئەم کەیسە نێردراوە بۆ ژمێریار — ناتوانرێت جۆری کەیس بگۆڕدرێت');
-        }
-        $caseChanges = [
-            'is_historical'   => $makeHistorical ? 1 : 0,
-            'historical_date' => $makeHistorical ? $historicalDate : null,
-        ];
-        $db->beginTransaction();
-        try {
-            $db->update('cases', $caseChanges, 'id = :id', ['id' => $caseId]);
-            if ($makeHistorical) {
-                // The open receipts are the old work: date them on the old day
-                // so they stay out of today's production figures.
-                $db->query(
-                    "UPDATE case_invoices SET work_date = :d WHERE case_id = :cid AND accounting_status IN ('draft','returned')",
-                    ['d' => $historicalDate, 'cid' => $caseId]
-                );
-                $db->query(
-                    "UPDATE case_treatments ct JOIN case_invoices ci ON ci.id = ct.invoice_id
-                        SET ct.performed_date = CONCAT(:d, ' ', TIME(COALESCE(ct.performed_date, ct.created_at)))
-                      WHERE ci.case_id = :cid AND ci.accounting_status IN ('draft','returned')",
-                    ['d' => $historicalDate, 'cid' => $caseId]
-                );
-            } else {
-                // A case that is no longer historical cannot keep pre-system money.
-                $db->query(
-                    "UPDATE case_invoices SET prior_paid_amount = 0 WHERE case_id = :cid AND accounting_status IN ('draft','returned')",
-                    ['cid' => $caseId]
-                );
-            }
-            AuditLog::logChange('case_historical_changed', 'cases', $caseId, $case, $caseChanges, (int)$currentUser['id']);
-            $db->commit();
-        } catch (Exception $e) {
-            $db->rollback();
-            case_view_fail($caseId, $e->getMessage());
+        if (empty($saved['success'])) {
+            case_view_fail($caseId, $saved['message'] ?? '');
         }
         header('Location: ' . APP_URL . '/cases/view.php?id=' . $caseId . '&tab=treatments');
         exit;
@@ -2416,7 +2470,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
         if ($ok && $createCount > 0) {
             $db->commit();
             finish_case_treatment_edit($billedInvoices, $caseId);
-            header('Location: ' . APP_URL . '/cases/view.php?id=' . $caseId . '&treatments_updated=' . $createCount . '&work_added=1');
+            // back to the receipt the row was edited on, when it was open alone
+            // (a row of several is corrected one after another)
+            $backInv = intval($_POST['return_inv'] ?? 0);
+            header('Location: ' . APP_URL . '/cases/view.php?id=' . $caseId . '&treatments_updated=' . $createCount . '&work_added=1'
+                . ($backInv > 0 ? '&tab=treatments&inv=' . $backInv : ''));
             exit;
         }
         $db->rollback();
@@ -2701,20 +2759,14 @@ foreach ($caseTreatments as $ct) {
 // Tabs newest-first, drafts before sent ones on the same date.
 $invoiceTabs = case_view_sort_invoice_tabs($caseInvoices);
 
-// Which tab opens first: ?inv=, else today's receipt, else «ئەمڕۆ» (0 — the
-// first work makes today's receipt), else the newest draft, else the newest tab.
+// Which tab opens first: the receipt ?inv= names, else «هەموو ئیشەکان» (-1) —
+// the whole case in one table with every open receipt under it, and today's
+// placeholder when none is open for today (its first work makes the receipt).
+// A receipt used to open alone, which hid the earlier work from the doctor.
 $showTodayTab = case_view_wants_today_tab($invoiceTabs, $case);
 $activeInvoiceId = intval($_GET['inv'] ?? 0);
 if (!isset($invoiceMetaById[$activeInvoiceId])) {
-    $activeInvoiceId = case_view_today_draft_id($invoiceTabs);
-    if (!$activeInvoiceId && !$showTodayTab) {
-        foreach ($invoiceTabs as $t) {
-            if ($t['status'] === 'draft') { $activeInvoiceId = (int)$t['id']; break; }
-        }
-        if (!$activeInvoiceId && !empty($invoiceTabs)) {
-            $activeInvoiceId = (int)$invoiceTabs[0]['id'];
-        }
-    }
+    $activeInvoiceId = -1;
 }
 
 // An open draft always justifies a send — that visit has no receipt with the
@@ -4600,12 +4652,14 @@ if ((isset($_GET['payment_added']) || isset($_GET['payment_requested']))
      the actions on the left, and underneath the case's money and its receipts
      (وەسڵەکان, moved up here from the sidebar). -->
 <?php
-// نوێ / کۆن — switchable only while no receipt has reached the accountant.
+// نوێ / کۆن — anyone while no receipt has reached the accountant; after that
+// the people who answer for the money (CaseManager::setHistorical).
 $caseTypeLocked = (bool)$db->fetch(
     "SELECT id FROM case_invoices WHERE case_id = :cid AND accounting_status NOT IN ('draft','returned','cancelled') LIMIT 1",
     ['cid' => $caseId]
 );
-$canToggleHistorical = $case['status'] === 'open' && !$caseTypeLocked;
+$canToggleHistorical = $case['status'] === 'open'
+    && (!$caseTypeLocked || $isAdmin || $isAccountant || Settings::priorPaidOnLockedInvoices());
 // ئامانەت — the whole point of the feature: the patient paid at the counter
 // this morning, hours before the doctor opened this case. Without this the
 // doctor has no way to know, and asks them for the money again.
@@ -5191,10 +5245,11 @@ body.has-bulk-bar .page-content { padding-bottom: 76px; }
                     $quadKeys = ['UR' => 'upper_right', 'UL' => 'upper_left', 'LR' => 'lower_right', 'LL' => 'lower_left'];
                     ?>
                     <div class="vt-bar"><?= render_visit_tab_bar($invoiceTabs, $activeInvoiceId, $case['status'], $showTodayTab) ?></div>
+                    <?= render_all_work_pane($case, $invoiceTabs, $caseTreatments, $payments, $activeInvoiceId > 0) ?>
 
                     <?php if ($showTodayTab): ?>
                     <!-- «ئەمڕۆ»: today's receipt, before its first work makes it -->
-                    <div class="vt-empty vt-today" data-invoice-pane="0"<?= $activeInvoiceId ? ' hidden' : '' ?>>
+                    <div class="vt-empty vt-today" data-invoice-pane="0"<?= $activeInvoiceId > 0 ? ' hidden' : '' ?>>
                         <i class="fas fa-sun"></i>
                         <p><b>وەسڵی ئەمڕۆ</b> — ددان هەڵبژێرە و کلیکی ڕاست بکە، وەسڵەکە خۆی دروست دەبێت.</p>
                         <button type="button" class="btn btn-primary" onclick="openNewVisitTab()">
@@ -8545,6 +8600,29 @@ function openDeleteInvoiceDialog(invoiceId, invoiceNumber) {
 }
 </script>
 <?php endif; ?>
+<?php if ($case['status'] === 'open'): ?>
+<!-- ئیشی دووبارە: the case already holds this work on another receipt (repeatAsk) -->
+<div class="dialog-overlay ra-overlay" id="repeatAskDialog">
+    <div class="dialog" style="max-width: 560px;">
+        <div class="dialog-header">
+            <h4><i class="fas fa-clone"></i> ئەم ئیشە پێشتر تۆمار کراوە</h4>
+            <button type="button" class="dialog-close" onclick="repeatAnswer(false)"><i class="fas fa-times"></i></button>
+        </div>
+        <div class="dialog-body">
+            <p class="ra-lead">ئەم ئیشە لەم کەیسەدا پێشتر لە وەسڵێکی تر تۆمار کراوە:</p>
+            <div id="repeatAskList" class="ra-list"></div>
+            <p class="ra-note">
+                ئەگەر <b>هەمان ئیشە</b>، دووبارە زیادی مەکە: پارەکەی دوو جار دەچێتە سەر نەخۆش.
+                تەنها ئەگەر ئیشێکی <b>نوێ</b>یە زیادی بکە.
+            </p>
+        </div>
+        <div class="dialog-footer">
+            <button type="button" class="btn btn-secondary" onclick="repeatAnswer(true)"><i class="fas fa-plus"></i> ئیشێکی نوێیە — زیادی بکە</button>
+            <button type="button" class="btn btn-primary" onclick="repeatAnswer(false)"><i class="fas fa-ban"></i> هەمان ئیشە — زیادی مەکە</button>
+        </div>
+    </div>
+</div>
+<?php endif; ?>
 <?php if (!empty($canToggleHistorical)): ?>
 <!-- نوێ / کۆن for an already-open case -->
 <div class="dialog-overlay" id="caseHistoricalDialog">
@@ -8561,6 +8639,7 @@ function openDeleteInvoiceDialog(invoiceId, invoiceNumber) {
                 <input type="hidden" name="is_historical" value="0">
                 <p style="margin:0; line-height:1.8;">
                     ئەم کەیسە دەگۆڕدرێت بۆ <strong>نوێ</strong>. بڕی <strong>دراوی پێشوو</strong> لەسەر وەسڵە نەنێردراوەکان سفر دەکرێتەوە.
+                    <?php if ($caseTypeLocked): ?><br>ئەگەر وەسڵێکی نێردراو یان پەسەندکراو دراوی پێشووی لەسەر بێت، سەرەتا دەبێت ئەو بڕە بکرێت بە سفر.<?php endif; ?>
                 </p>
                 <?php else: ?>
                 <input type="hidden" name="is_historical" value="1">
@@ -8570,7 +8649,12 @@ function openDeleteInvoiceDialog(invoiceId, invoiceNumber) {
                            value="<?= htmlspecialchars(substr((string)($case['created_at'] ?? date('Y-m-d')), 0, 10)) ?>">
                 </div>
                 <div style="font-size: 12px; color: #7a4a12; background: #fff8ee; border-radius: 6px; padding: 8px 10px; line-height: 1.8;">
+                    <?php if ($caseTypeLocked): ?>
+                    وەسڵی ئەم کەیسە پێشتر نێردراوە: بەرواری وەسڵەکان و پارە وەرگیراوەکان <strong>وەک خۆیان دەمێننەوە</strong>.
+                    دوای خەزنکردن، لە وەسڵەکەدا بڕی <strong>دراوی پێشوو</strong> بنووسە؛
+                    <?php else: ?>
                     وەسڵە نەنێردراوەکانی ئەم کەیسە دەچنە سەر ئەو بەروارە. دواتر لە وەسڵەکەدا بڕی <strong>دراوی پێشوو</strong> بنووسە؛
+                    <?php endif; ?>
                     ئەو پارەیە قەرز کەم دەکاتەوە بەڵام ناچێتە ناو داهاتی سندوق، و ماوەکەی دەبێتە قەرز.
                 </div>
                 <?php endif; ?>
@@ -10374,7 +10458,7 @@ function toast(type, message) {
 // which one: an invoice id, 'unbilled' (work not yet sent), or 'all'.
 const RECEIPT_SRC = '<?= APP_URL ?>/cases/receipt.php?id=<?= $caseId ?>&embed=1';
 // Default = the tab the page opened on (newest draft, else newest invoice).
-const RECEIPT_DEFAULT = <?= $activeInvoiceId ? (int)$activeInvoiceId : json_encode('all') ?>;
+const RECEIPT_DEFAULT = <?= $activeInvoiceId > 0 ? (int)$activeInvoiceId : json_encode('all') ?>;
 let receiptCurrent = null;
 
 function receiptSrcFor(invoice) {
@@ -11089,9 +11173,10 @@ async function quickAddTreatments(ids, qtyPerTooth = 1) {
             // read each time: the first one may have just made today's receipt
             const activeTab = document.querySelector('.vt-tab.is-active[data-invoice-tab]');
             if (activeTab) fd.set('invoice_id', activeTab.dataset.invoiceTab);
-            const d = await fetch(window.location.href, { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then(r => r.json());
+            const d = await caseWorkPost(fd);
             if (!d.success) {
-                toast('error', (done.length ? done.length + ' زیادکرا؛ ' : '') + t.name + ': ' + (d.message || 'هەڵەیەک ڕوویدا'));
+                // «هەمان ئیشە» was the answer: nothing to report, the rest is not tried
+                if (!d.cancelled) toast('error', (done.length ? done.length + ' زیادکرا؛ ' : '') + t.name + ': ' + (d.message || 'هەڵەیەک ڕوویدا'));
                 break;
             }
             applyCaseSnapshot(d);
@@ -11247,7 +11332,8 @@ async function refreshLiveCase(force) {
         Array.from(row.querySelectorAll('.rt-combo-id, .rt-tooth-in')).some(input => String(input.value || '').trim() !== '')
     );
     // .tw-pop: a tooth's card is up — swapping the receipt under it moves the page and closes it
-    if (focusedQuickRow || dirtyQuickRow || document.querySelector('.dialog-overlay.open, form[data-busy="1"], .tw-pop')) return;
+    // td.is-editing: a row is open under the pencil — swapping the receipt would throw the edit away
+    if (focusedQuickRow || dirtyQuickRow || document.querySelector('.dialog-overlay.open, form[data-busy="1"], .tw-pop, td.is-editing')) return;
     liveSnapshotBusy = true;
     const revisionAsked = currentLiveRevision;
     try {
@@ -11262,7 +11348,7 @@ async function refreshLiveCase(force) {
         const data = await response.json();
         // This page changed something while the answer was on its way: the answer
         // is older than what is on screen. The next round brings a fresh one.
-        if (currentLiveRevision !== revisionAsked || document.querySelector('.tw-pop')) return;
+        if (currentLiveRevision !== revisionAsked || document.querySelector('.tw-pop, td.is-editing')) return;
         if (!window.invoiceCorrectionOpen && data.success && data.revision
             && (data.revision !== currentLiveRevision || requestedInvoiceId !== lastLiveInvoiceId)) {
             applyCaseSnapshot(data);
@@ -11300,6 +11386,8 @@ function applyCaseSnapshot(d) {
     if (d.case_totals) updateCaseTotalsUI(d.case_totals);
     if (d.pane_html && d.invoice_id) {
         applyInvoiceSnapshot(d, parseInt(d.invoice_id, 10));
+    } else {
+        applyAllWork(d);
     }
     updateInvoiceCount(d.invoice_count);
     // refresh the tooth panel if it is open
@@ -11373,12 +11461,11 @@ document.addEventListener('DOMContentLoaded', function () {
         const fd = new FormData(form);
         fd.set('ajax', '1');
         const saveAndNew = fd.get('save_and_new') === '1';
-        fetch(window.location.href, {method: 'POST', body: fd, headers: {'X-Requested-With': 'XMLHttpRequest'}})
-            .then(r => r.json())
+        caseWorkPost(fd)
             .then(d => {
                 form.dataset.busy = '';
                 setFormLoading(form, false);
-                if (!d.success) { toast('error', d.message || 'هەڵەیەک ڕوویدا'); return; }
+                if (!d.success) { if (!d.cancelled) toast('error', d.message || 'هەڵەیەک ڕوویدا'); return; }
                 applyCaseSnapshot(d);
                 toast('success', 'چارەسەر زیادکرا و چارتەکە نوێکرایەوە');
                 if (saveAndNew) {
@@ -12690,6 +12777,39 @@ document.addEventListener('DOMContentLoaded', function() {
 let selectedTeeth = { UL: [], UR: [], LL: [], LR: [] };
 let currentQuadrantForSelection = null;
 let activeVisitTab = <?= (int)$activeInvoiceId ?>;
+// «هەموو ئیشەکان»: the whole case in one table with every open receipt under
+// it (and «ئەمڕۆ», pane 0, while none is open for today). Any other tab is one
+// receipt alone.
+const ALL_WORK_TAB = -1;
+function visitPaneHidden(pane) {
+    const id = parseInt(pane.dataset.invoicePane, 10);
+    if (activeVisitTab === ALL_WORK_TAB) return !(id === ALL_WORK_TAB || id === 0 || pane.dataset.open === '1');
+    return id !== activeVisitTab;
+}
+/** The strip comes from the server marked for the receipt it answered about; the page knows its own tab. */
+function markVisitTab() {
+    document.querySelectorAll('[data-invoice-tab]').forEach(t => {
+        t.classList.toggle('is-active', parseInt(t.dataset.invoiceTab, 10) === activeVisitTab);
+    });
+}
+/** «هەموو ئیشەکان» as the server just drew it. */
+function applyAllWork(d) {
+    if (d.all_html === undefined) return;
+    const old = document.querySelector('[data-invoice-pane="' + ALL_WORK_TAB + '"]');
+    if (!old) return;
+    old.outerHTML = d.all_html;
+    const pane = document.querySelector('[data-invoice-pane="' + ALL_WORK_TAB + '"]');
+    if (pane) pane.hidden = visitPaneHidden(pane);
+}
+<?php
+// ئیشی دووبارە asked about after a plain form post (case_view_repeat_guard): once.
+$repeatAsk = $_SESSION['case_repeat_ask'] ?? null;
+unset($_SESSION['case_repeat_ask']);
+if (!is_array($repeatAsk) || (int)($repeatAsk['case_id'] ?? 0) !== (int)$caseId) {
+    $repeatAsk = null;
+}
+?>
+const REPEAT_ASK = <?= json_encode($repeatAsk, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
 
 function switchVisitTab(invoiceId) {
     if (window.invoiceCorrectionOpen && Number(invoiceId) !== Number(activeVisitTab)) {
@@ -12698,18 +12818,17 @@ function switchVisitTab(invoiceId) {
     }
     activeVisitTab = parseInt(invoiceId, 10);
     document.querySelectorAll('[data-invoice-pane]').forEach(p => {
-        p.hidden = parseInt(p.dataset.invoicePane, 10) !== activeVisitTab;
+        p.hidden = visitPaneHidden(p);
     });
-    document.querySelectorAll('[data-invoice-tab]').forEach(t => {
-        t.classList.toggle('is-active', parseInt(t.dataset.invoiceTab, 10) === activeVisitTab);
-    });
+    markVisitTab();
     // Teeth picked for another tab must not leak into this one
     rtClear(activeVisitTab, true);
     // Keep the URL shareable/reloadable on the same tab
     try {
         const u = new URL(window.location.href);
         u.searchParams.set('tab', 'treatments');
-        u.searchParams.set('inv', activeVisitTab);
+        if (activeVisitTab > 0) u.searchParams.set('inv', activeVisitTab);
+        else u.searchParams.delete('inv');
         history.replaceState(null, '', u.toString());
     } catch (e) { /* older browsers — cosmetic only */ }
     // Pull this receipt's newest server-rendered rows immediately. The
@@ -12718,9 +12837,17 @@ function switchVisitTab(invoiceId) {
     refreshLiveCase(true);
 }
 
-// The add row of a given tab (null when the tab is already sent)
+// The add row of a given tab (null when the tab is already sent). On «هەموو
+// ئیشەکان» it is the row of the open receipt under the table — the one last
+// worked in (rtAddTid) when more than one receipt is open.
+let rtAddTid = 0;
 function rtRow(tid) {
-    return document.querySelector('.rt-add-row[data-add-for="' + (tid || activeVisitTab) + '"]');
+    const id = parseInt(tid, 10) || activeVisitTab;
+    if (id !== ALL_WORK_TAB) return document.querySelector('.rt-add-row[data-add-for="' + id + '"]');
+    const used = rtAddTid
+        ? document.querySelector('.vt-pane:not([hidden]) .rt-add-row[data-add-for="' + rtAddTid + '"]')
+        : null;
+    return used || document.querySelector('.vt-pane:not([hidden]) .rt-add-row');
 }
 
 // Palmer label + quadrant → FDI, so a typed "5,7" in the UR box becomes real
@@ -12861,7 +12988,9 @@ function rtSyncQty(tid) {
 
 // Clicking the chart button opens the visual picker for that quadrant.
 function openVisitToothPicker(tid, quadrant) {
-    if (tid && parseInt(tid, 10) !== activeVisitTab) switchVisitTab(tid);
+    rtAddTid = parseInt(tid, 10) || 0;
+    // on «هەموو ئیشەکان» the receipt is already on screen, under the table
+    if (tid && parseInt(tid, 10) !== activeVisitTab && activeVisitTab !== ALL_WORK_TAB) switchVisitTab(tid);
     rtReadTeeth(tid);   // keep what is already typed
     openToothSelector(quadrant || 'UR');
 }
@@ -12910,12 +13039,93 @@ function rtClear(tid, keepFocus) {
     }
 }
 
+// ── ئیشی دووبارە ───────────────────────────────────────────────────
+// The server refuses work the case already holds on another receipt and sends
+// back what it found (case_view_repeat_guard). The doctor says whether it is
+// the same work — then nothing is added — or new work, which is posted again
+// with confirm_repeat=1.
+let repeatPending = null;   // {resolve, isNew} while the question is on screen
+function repeatAsk(info) {
+    const overlay = document.getElementById('repeatAskDialog');
+    const list = document.getElementById('repeatAskList');
+    if (!overlay || !list) return Promise.resolve(true);
+    list.innerHTML = (info.earlier || []).map(function (r) {
+        const where = r.tooth_number ? toothTag(Number(r.tooth_number))
+            : (r.arch_type === 'upper' ? 'ماکزیلا / سەرەوە' : (r.arch_type === 'lower' ? 'ماندیبل / خوارەوە' : 'بێ ژمارەی ددان'));
+        return '<div class="ra-row"><div class="ra-what"><b>' + escapeHtml(r.treatment_name) + '</b> <span>' + where + '</span></div>'
+            + '<div class="ra-when"><bdi>' + escapeHtml(String(r.work_date).replace(/-/g, '/')) + '</bdi> · <bdi dir="ltr">'
+            + escapeHtml(r.invoice_no) + '</bdi> · ' + escapeHtml(r.state) + '</div>'
+            + '<div class="ra-money">ژمارە ' + numberFormat(r.quantity) + ' · <b>' + numberFormat(r.price) + '</b></div></div>';
+    }).join('');
+    return new Promise(function (resolve) {
+        repeatPending = { resolve: resolve, isNew: false };
+        overlay.classList.add('open');
+    });
+}
+function repeatAnswer(isNew) {
+    if (repeatPending) repeatPending.isNew = !!isNew;
+    const overlay = document.getElementById('repeatAskDialog');
+    if (overlay) overlay.classList.remove('open');
+}
+document.addEventListener('DOMContentLoaded', function () {
+    const overlay = document.getElementById('repeatAskDialog');
+    if (!overlay) return;
+    // However the dialog goes away (a button, the backdrop, another dialog), the
+    // question is answered: anything but «ئیشێکی نوێیە» adds nothing.
+    new MutationObserver(function () {
+        if (overlay.classList.contains('open') || !repeatPending) return;
+        const p = repeatPending;
+        repeatPending = null;
+        p.resolve(p.isNew);
+    }).observe(overlay, { attributes: true, attributeFilter: ['class'] });
+
+    if (!REPEAT_ASK) return;
+    // a plain form was stopped on the server: ask now, and post it again if it is new work
+    repeatAsk(REPEAT_ASK).then(function (isNew) {
+        if (!isNew) { toast('info', 'زیاد نەکرا — ئیشەکە پێشتر تۆمار کراوە'); return; }
+        const form = document.createElement('form');
+        form.method = 'POST';
+        form.style.display = 'none';
+        const add = function (name, value) {
+            const input = document.createElement('input');
+            input.type = 'hidden';
+            input.name = name;
+            input.value = value;
+            form.appendChild(input);
+        };
+        (REPEAT_ASK.fields || []).forEach(function (pair) { add(pair[0], pair[1]); });
+        add('csrf_token', window.CSRF_TOKEN || CSRF_TOKEN);
+        add('confirm_repeat', '1');
+        document.body.appendChild(form);
+        form.submit();
+    });
+});
+/** Post work to the case; when the case already holds it on another receipt, ask first. */
+function caseWorkPost(fd) {
+    const send = function () {
+        return fetch(window.location.href, { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then(r => r.json());
+    };
+    return send().then(function (d) {
+        if (!d || d.success || !d.repeat) return d;
+        return repeatAsk(d.repeat).then(function (isNew) {
+            if (!isNew) {
+                toast('info', 'زیاد نەکرا — ئیشەکە پێشتر تۆمار کراوە');
+                return { success: false, cancelled: true };
+            }
+            fd.set('confirm_repeat', '1');
+            return send();
+        });
+    });
+}
+
 let rtSaveBusy = false;
 function rtSave(tid) {
     if (rtSaveBusy) return;
-    const invoiceId = parseInt(tid, 10) || activeVisitTab;
+    let invoiceId = parseInt(tid, 10) || activeVisitTab;
     const row = rtRow(invoiceId);
     if (!row) return;
+    // the row names its own receipt (on «هەموو ئیشەکان» the tab is not one)
+    invoiceId = parseInt(row.dataset.addFor, 10) || invoiceId;
 
     const search = row.querySelector('.rt-combo-input');
     const treatmentId = (row.querySelector('.rt-combo-id') || {}).value || '';
@@ -12952,10 +13162,9 @@ function rtSave(tid) {
     if (requiresTooth) fd.set('tooth_numbers', JSON.stringify(teeth));
     else fd.set('tooth_number', '');
 
-    fetch(window.location.href, { method: 'POST', body: fd, headers: { 'X-Requested-With': 'XMLHttpRequest' } })
-        .then(r => r.json())
+    caseWorkPost(fd)
         .then(d => {
-            if (!d.success) { toast('error', d.message || 'هەڵەیەک ڕوویدا'); return; }
+            if (!d.success) { if (!d.cancelled) toast('error', d.message || 'هەڵەیەک ڕوویدا'); return; }
             toast('success', requiresTooth
                 ? ((d.added || teeth.length) + ' چارەسەر زیادکرا')
                 : 'کارەکە بێ ژمارەی ددان زیادکرا');
@@ -13009,16 +13218,18 @@ function applyInvoiceSnapshot(d, invoiceId) {
     const bar = document.querySelector('.vt-bar');
     if (d.tabs_html !== undefined && bar) {
         bar.innerHTML = d.tabs_html;
+        markVisitTab();
         // "no receipt yet" goes once a receipt exists; «ئەمڕۆ» once today's does
-        if (bar.querySelector('[data-invoice-tab]:not([data-invoice-tab="0"])')) {
+        if (bar.querySelector('[data-invoice-tab]:not([data-invoice-tab="0"]):not([data-invoice-tab="-1"])')) {
             const placeholder = document.querySelector('#treatmentTableView .vt-empty:not(.vt-today)');
             if (placeholder) placeholder.remove();
         }
-        if (!bar.querySelector('[data-invoice-tab="0"]')) {
+        if (!bar.querySelector('[data-invoice-tab="0"], [data-today="1"]')) {
             const today = document.querySelector('#treatmentTableView .vt-today');
             if (today) today.remove();
         }
     }
+    applyAllWork(d);
 
     if (d.pane_html && invoiceId) {
         let pane = document.querySelector('[data-invoice-pane="' + invoiceId + '"]');
@@ -13038,18 +13249,19 @@ function applyInvoiceSnapshot(d, invoiceId) {
                 }
             }
         } else {
-            const wasHidden = pane.hidden;
             pane.outerHTML = d.pane_html;
             pane = document.querySelector('[data-invoice-pane="' + invoiceId + '"]');
             if (pane) {
-                pane.hidden = wasHidden;
+                // a receipt that was just sent leaves «هەموو ئیشەکان»'s open ones, and the reverse
+                pane.hidden = visitPaneHidden(pane);
                 wireAddRowPickers(pane);
             }
         }
         // Work always lands on the receipt the server chose — show it, so the
-        // doctor sees where it went.
+        // doctor sees where it went. On «هەموو ئیشەکان» it opens under the table.
         if (isNewPane) {
-            switchVisitTab(invoiceId);
+            if (activeVisitTab === ALL_WORK_TAB) pane.hidden = visitPaneHidden(pane);
+            else switchVisitTab(invoiceId);
         }
     }
     if (d.invoice) {
@@ -13068,6 +13280,7 @@ function applyInvoiceSnapshot(d, invoiceId) {
 function wireAddRowPickers(root) {
     (root || document).querySelectorAll('.rt-add-row').forEach(row => {
         const tid = row.dataset.addFor;
+        row.addEventListener('focusin', function () { rtAddTid = parseInt(tid, 10) || 0; });
 
         // ── treatment combo ──
         const combo = row.querySelector('.rt-combo-input');
@@ -13356,6 +13569,7 @@ function rtComboHighlight() {
 function rtComboPick(input, id) {
     const t = treatmentCatalog.find(x => String(x.id) === String(id));
     if (!t) return;
+    if (input.id === 'edit-treatment') { editComboPick(input, t); return; }
     const row = input.closest('.rt-add-row');
     input.value = t.name;
     input.classList.add('is-chosen');
@@ -13406,6 +13620,9 @@ document.addEventListener('DOMContentLoaded', function () {
         const target = e.target;
         if (target === rtComboMenu) return;
         if (target && target.nodeType === 1 && target.closest && target.closest('.rt-combo-list')) return;
+        // Only what holds the field moves it: the side menu scrolling by itself
+        // (it does, as its groups open) used to shut the list under the mouse.
+        if (target && target.nodeType === 1 && !target.contains(rtComboOwner)) return;
         rtComboClose();
     }, true);
 });
@@ -13838,7 +14055,8 @@ function removeInlineKeyboardShortcuts() {
 }
 
 document.addEventListener('DOMContentLoaded', function () {
-    if (rtRow(activeVisitTab)) addInlineKeyboardShortcuts();
+    // always: a receipt opened later (the first work of the day) brings its own add row
+    addInlineKeyboardShortcuts();
     wireAddRowPickers(document);
 });
 
@@ -14058,7 +14276,7 @@ function editGroupedTreatment(treatmentData) {
     editingTreatmentData = treatmentData;
     originalRowContent = targetRow.innerHTML;
     const quantity = treatmentData.total_quantity;
-    const unitPrice = treatmentData.unit_price;
+    const unitPrice = Number(treatmentData.unit_price) || 0;   // «125000», not «125000.00»
     editSelectedTeeth = {
         UL: treatmentData.upper_left_fdi || [],
         UR: treatmentData.upper_right_fdi || [],
@@ -14086,7 +14304,16 @@ function editGroupedTreatment(treatmentData) {
 
     targetRow.innerHTML = `
         <td class="rt-c-no is-editing">${rowNum}</td>
-        <td class="rt-c-desc is-editing"><strong>${escapeHtml(treatmentName)}</strong></td>
+        <td class="rt-c-desc is-editing">
+            <div class="rt-combo rt-edit-combo">
+                <input type="text" class="rt-field rt-combo-input is-chosen" id="edit-treatment" autocomplete="off"
+                       value="${escapeHtml(treatmentName)}" placeholder="چارەسەر بگەڕێ یان هەڵبژێرە..."
+                       aria-label="گۆڕینی چارەسەر" title="بۆ گۆڕینی چارەسەر: ناوەکەی بنووسە یان لیستەکە بکەرەوە">
+                <button type="button" class="rt-combo-caret" tabindex="-1" title="پیشاندانی هەموو چارەسەرەکان">
+                    <i class="fas fa-chevron-down"></i>
+                </button>
+            </div>
+        </td>
         <td class="rt-c-teeth is-editing">${locationEditor}</td>
         <td class="rt-c-qty is-editing"><input type="number" id="edit-quantity" class="rt-field" value="${quantity}" step="1" min="1" oninput="updateEditTotal()"></td>
         <td class="rt-c-unit is-editing"><input type="number" id="edit-price" class="rt-field" value="${unitPrice}" step="0.01" min="0" oninput="updateEditTotal()"></td>
@@ -14097,10 +14324,13 @@ function editGroupedTreatment(treatmentData) {
         </span></td>
     `;
 
-    // Auto-focus on quantity field for faster editing
+    wireEditCombo(targetRow);
+
+    // Auto-focus on quantity field for faster editing — unless the row is
+    // already being worked in (the treatment box was clicked straight away)
     setTimeout(() => {
         const qtyInput = document.getElementById('edit-quantity');
-        if (qtyInput) {
+        if (qtyInput && !targetRow.contains(document.activeElement)) {
             qtyInput.focus();
             qtyInput.select();
         }
@@ -14108,6 +14338,74 @@ function editGroupedTreatment(treatmentData) {
 
     // Add keyboard shortcuts for fast editing
     addEditKeyboardShortcuts(treatmentData);
+}
+
+// The pencil row's treatment box: the same search list as the add row
+// (rtComboOpen). Picking another treatment changes what the row IS — کیفی میتاڵ
+// to کیفی زیرکۆن — and brings that treatment's price, which can still be typed
+// over. Text that was only typed, not picked, is not a treatment: leaving the
+// box puts the name back.
+let editPickedTreatment = null;   // the catalog treatment picked in the row being edited; null = unchanged
+function wireEditCombo(row) {
+    editPickedTreatment = null;
+    const combo = row.querySelector('#edit-treatment');
+    if (!combo) return;
+    const current = function () { return editPickedTreatment ? editPickedTreatment.name : (editingTreatmentData ? editingTreatmentData.treatment_name : ''); };
+    combo.addEventListener('input', function () {
+        this.classList.remove('is-chosen');
+        rtComboOpen(this, this.value);
+    });
+    combo.addEventListener('focus', function () { this.select(); });
+    combo.addEventListener('blur', function () {
+        const el = this;
+        setTimeout(function () {
+            if (rtComboOwner === el) rtComboClose();
+            if (document.body.contains(el) && !el.classList.contains('is-chosen')) {
+                el.value = current();
+                el.classList.add('is-chosen');
+            }
+        }, 150);
+    });
+    combo.addEventListener('keydown', function (e) {
+        const open = rtComboMenu && !rtComboMenu.hidden && rtComboOwner === this;
+        const items = open ? rtComboMenu.querySelectorAll('.rt-combo-item') : [];
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (!open) { rtComboOpen(this, ''); return; }
+            if (!items.length) return;
+            rtComboIndex = (rtComboIndex + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+            rtComboHighlight();
+        } else if (e.key === 'Enter' && !(e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            if (open && items.length && rtComboIndex >= 0) rtComboPick(this, items[rtComboIndex].dataset.id);
+        } else if (e.key === 'Escape' && open) {
+            // closes the list only; a second Escape leaves the edit
+            e.preventDefault();
+            e.stopPropagation();
+            rtComboClose();
+        }
+    });
+    const caret = row.querySelector('.rt-edit-combo .rt-combo-caret');
+    if (caret) {
+        caret.addEventListener('mousedown', function (e) { e.preventDefault(); });
+        caret.addEventListener('click', function () {
+            if (rtComboMenu && !rtComboMenu.hidden && rtComboOwner === combo) { rtComboClose(); return; }
+            combo.focus();
+            rtComboOpen(combo, '');   // the caret always shows the whole list
+        });
+    }
+}
+function editComboPick(input, t) {
+    editPickedTreatment = t;
+    input.value = t.name;
+    input.classList.add('is-chosen');
+    rtRecentPush(t.id);
+    rtComboClose();
+    const price = document.getElementById('edit-price');
+    if (price) price.value = t.price;
+    updateEditTotal();
+    const qty = document.getElementById('edit-quantity');
+    if (qty) { qty.focus(); qty.select(); }
 }
 
 function updateEditTotal() {
@@ -14177,13 +14475,13 @@ function saveEditedTreatment(treatmentData) {
     const treatmentIdInput = document.createElement('input');
     treatmentIdInput.type = 'hidden';
     treatmentIdInput.name = 'treatment_id';
-    treatmentIdInput.value = treatmentData.treatment_id || '';
+    treatmentIdInput.value = (editPickedTreatment ? editPickedTreatment.id : treatmentData.treatment_id) || '';
     form.appendChild(treatmentIdInput);
 
     const treatmentNameInput = document.createElement('input');
     treatmentNameInput.type = 'hidden';
     treatmentNameInput.name = 'treatment_name';
-    treatmentNameInput.value = treatmentData.treatment_name;
+    treatmentNameInput.value = editPickedTreatment ? editPickedTreatment.name : treatmentData.treatment_name;
     form.appendChild(treatmentNameInput);
 
     // Add new values
@@ -14206,6 +14504,13 @@ function saveEditedTreatment(treatmentData) {
     teethInput.value = JSON.stringify(needsTooth ? allSelectedTeeth : []);
     form.appendChild(teethInput);
 
+    // the page comes back on the receipt that is open alone, if one is
+    const backInput = document.createElement('input');
+    backInput.type = 'hidden';
+    backInput.name = 'return_inv';
+    backInput.value = activeVisitTab > 0 ? String(activeVisitTab) : '';
+    form.appendChild(backInput);
+
     document.body.appendChild(form);
     form.submit();
 }
@@ -14217,6 +14522,8 @@ function cancelEditTreatment() {
     editingRow = null;
     editingTreatmentData = null;
     originalRowContent = null;
+    editPickedTreatment = null;
+    rtComboClose();
     WorkDone.paint();       // the row came back as it was before the edit; a ✓ may have changed since
     removeEditKeyboardShortcuts();
 }

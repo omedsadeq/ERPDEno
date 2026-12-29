@@ -52,54 +52,15 @@ $panePendingPlan = !empty($pendingOrRejectedPlan)
     : null;
 $quadKeys = ['UR' => 'upper_right', 'UL' => 'upper_left', 'LR' => 'lower_right', 'LL' => 'lower_left'];
 
-// Group by treatment + price + clinical location. Whole-arch and service work
-// intentionally stays outside the tooth quadrants: it is one billable job,
-// not a hidden list of synthetic teeth.
-$groups = [];
-$groupDone = [];   // ئیشی تەواوبوو per group: how many of its rows, and the latest ✓
-foreach ($rows as $ct) {
-    if (($ct['status'] ?? '') === 'cancelled') continue;
-    $archType = in_array(($ct['arch_type'] ?? 'none'), ['upper', 'lower'], true)
-        ? $ct['arch_type'] : 'none';
-    // Any treatment may be saved with or without a tooth; the row decides.
-    $requiresTooth = $archType === 'none' && !empty($ct['tooth_number']);
-    $key = ($ct['treatment_id'] ?? 0) . '_' . $ct['treatment_name'] . '_' . $ct['unit_price']
-        . '_' . $archType . '_' . ($requiresTooth ? 'tooth' : 'service');
-    if (!isset($groups[$key])) {
-        $groups[$key] = [
-            'group_uid' => 'tg-' . (int)$ct['id'],
-            'treatment_id' => (int)($ct['treatment_id'] ?? 0),
-            'treatment_name' => $ct['treatment_name'],
-            'unit_price'     => $ct['unit_price'],
-            'arch_type' => $archType,
-            'requires_tooth' => $requiresTooth,
-            'upper_left' => [], 'upper_right' => [], 'lower_left' => [], 'lower_right' => [],
-            'upper_left_fdi' => [], 'upper_right_fdi' => [], 'lower_left_fdi' => [], 'lower_right_fdi' => [],
-            'total_quantity' => 0, 'total_price' => 0, 'discount' => 0, 'treatment_ids' => [],
-        ];
-        $groupDone[$key] = ['n' => 0, 'last' => null];
-    }
-    if (!empty($ct['done_at'])) {
-        $groupDone[$key]['n']++;
-        if ($groupDone[$key]['last'] === null || $ct['done_at'] > $groupDone[$key]['last']['done_at']) {
-            $groupDone[$key]['last'] = ['done_at' => $ct['done_at'], 'by' => $ct['done_by_name'] ?? ''];
-        }
-    }
-    if ($requiresTooth && $ct['tooth_number']) {
-        $q = $dentalChart->getQuadrant($ct['tooth_number']);
-        if (isset($quadKeys[$q])) {
-            $groups[$key][$quadKeys[$q]][] = $palmerNumbers[$ct['tooth_number']] ?? $ct['tooth_number'];
-            $groups[$key][$quadKeys[$q] . '_fdi'][] = $ct['tooth_number'];
-        }
-    }
-    $groups[$key]['total_quantity'] += $ct['quantity'];
-    $groups[$key]['total_price']    += $ct['final_price'];
-    $groups[$key]['discount']       += $ct['discount'];
-    $groups[$key]['treatment_ids'][] = $ct['id'];
-}
-$paneHidden = !empty($paneAlwaysVisible) ? false : ($tid !== $activeInvoiceId);
+// Grouped rows and their ئیشی تەواوبوو counts: cases/partials/work_rows.php.
+require_once __DIR__ . '/work_rows.php';
+[$groups, $groupDone] = case_work_groups($rows, $dentalChart, $palmerNumbers);
+// «هەموو ئیشەکان» (-1, all_work_pane.php) lists the work of the receipts that
+// are with the accountant; every receipt still open shows under it, whole.
+$paneHidden = !empty($paneAlwaysVisible) ? false
+    : ((int)$activeInvoiceId === -1 ? !$isDraft : ($tid !== (int)$activeInvoiceId));
 ?>
-<div class="vt-pane" data-invoice-pane="<?= $tid ?>" <?= $paneHidden ? 'hidden' : '' ?>>
+<div class="vt-pane" data-invoice-pane="<?= $tid ?>" data-open="<?= $isDraft ? 1 : 0 ?>" <?= $paneHidden ? 'hidden' : '' ?>>
 
     <div class="vt-head vt-head--<?= $tab['status'] ?>">
         <div class="vt-head-main">
@@ -272,48 +233,8 @@ $paneHidden = !empty($paneAlwaysVisible) ? false : ($tid !== $activeInvoiceId);
                 <?php $rn = 1; foreach ($groups as $groupKey => $gt): ?>
                 <tr data-treatment-group="<?= htmlspecialchars($gt['group_uid']) ?>">
                     <td class="rt-c-no"><?= $rn++ ?></td>
-                    <?php
-                    // ئیشی تەواوبوو — apart from the money, so it does not ask whether
-                    // the receipt is a draft. assets/js/work-done.js repaints the pill.
-                    $wdOf = count($gt['treatment_ids']);
-                    $wdN = $groupDone[$groupKey]['n'];
-                    $wdAll = $wdN === $wdOf;
-                    $wdLast = $groupDone[$groupKey]['last'];
-                    $wdCan = !empty($canMarkWorkDone);
-                    $wdTitle = $wdLast
-                        ? 'تەواو بوو — ' . str_replace('-', '/', substr($wdLast['done_at'], 0, 10)) . ($wdLast['by'] ? ' · ' . $wdLast['by'] : '')
-                        : 'ئەم ئیشە تەواو بوو';
-                    ?>
-                    <td class="rt-c-desc">
-                        <?php if ($wdCan || $wdN): ?>
-                        <div class="rt-desc-line">
-                            <span><?= htmlspecialchars($gt['treatment_name']) ?></span>
-                            <<?= $wdCan ? 'button type="button" onclick="WorkDone.pill(this)" aria-pressed="' . ($wdAll ? 'true' : ($wdN ? 'mixed' : 'false')) . '" data-work-done="' . implode(',', array_map('intval', $gt['treatment_ids'])) . '"' : 'span' ?>
-
-                                class="wd-pill<?= $wdAll ? ' is-done' : ($wdN ? ' is-part' : '') ?><?= $wdCan ? '' : ' is-static' ?>"
-                                title="<?= htmlspecialchars($wdTitle) ?>"><i class="fas fa-check"></i><span class="wd-label"><?= $wdAll ? 'تەواو بوو' : ($wdN ? "<bdi>{$wdN}/{$wdOf}</bdi> تەواو" : 'تەواو بوو؟') ?></span></<?= $wdCan ? 'button' : 'span' ?>>
-                        </div>
-                        <?php else: ?>
-                        <?= htmlspecialchars($gt['treatment_name']) ?>
-
-                        <?php endif; ?>
-                    </td>
-                    <td class="rt-c-teeth">
-                        <?php if ($gt['arch_type'] === 'upper'): ?>
-                        <span class="rt-location-badge is-upper"><i class="fas fa-teeth-open"></i> ماکزیلا / سەرەوە</span>
-                        <?php elseif ($gt['arch_type'] === 'lower'): ?>
-                        <span class="rt-location-badge is-lower"><i class="fas fa-teeth-open"></i> ماندیبل / خوارەوە</span>
-                        <?php elseif (!$gt['requires_tooth']): ?>
-                        <span class="rt-location-badge is-service"><i class="fas fa-briefcase-medical"></i> بێ ژمارەی ددان</span>
-                        <?php elseif ($gt['upper_right'] || $gt['upper_left'] || $gt['lower_right'] || $gt['lower_left']): ?>
-                        <div class="tooth-cross">
-                            <span class="tc-ur"><?= htmlspecialchars(implode(',', $gt['upper_right'])) ?></span>
-                            <span class="tc-ul"><?= htmlspecialchars(implode(',', $gt['upper_left'])) ?></span>
-                            <span class="tc-lr"><?= htmlspecialchars(implode(',', $gt['lower_right'])) ?></span>
-                            <span class="tc-ll"><?= htmlspecialchars(implode(',', $gt['lower_left'])) ?></span>
-                        </div>
-                        <?php endif; ?>
-                    </td>
+                    <td class="rt-c-desc"><?= case_work_desc_cell($gt, $groupDone[$groupKey], !empty($canMarkWorkDone)) ?></td>
+                    <td class="rt-c-teeth"><?= case_work_teeth_cell($gt) ?></td>
                     <td class="rt-c-qty"><?= number_format($gt['total_quantity']) ?></td>
                     <td class="rt-c-unit"><?= $ipMoney($gt['unit_price']) ?></td>
                     <td class="rt-c-total"><?= $ipMoney($gt['total_price']) ?></td>

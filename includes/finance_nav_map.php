@@ -51,6 +51,7 @@ function finance_nav_definitions(): array
                 ['page' => 'debt-overview', 'url' => 'debt-overview.php', 'label' => 'پوختەی قەرز', 'icon' => 'fa-chart-pie', 'can' => 'page.debts'],
                 ['page' => 'debts', 'url' => 'debts.php', 'label' => 'قەرزەکان', 'icon' => 'fa-hand-holding-usd', 'can' => 'page.debts'],
                 ['page' => 'debt-ageing', 'url' => 'debt-ageing.php', 'label' => 'تەمەنی قەرز', 'icon' => 'fa-hourglass-half', 'can' => 'page.debts'],
+                ['page' => 'work-repeats', 'url' => 'work-repeats.php', 'label' => 'ئیشی دووبارە', 'icon' => 'fa-clone', 'can' => 'page.debts'],
                 ['page' => 'installments', 'url' => 'installments.php', 'label' => 'قیستەکان', 'icon' => 'fa-credit-card', 'can' => 'page.installments'],
                 ['page' => 'accountant/debt-collection', 'url' => 'accountant/debt-collection.php', 'label' => 'کۆکردنەوەی قەرز', 'icon' => 'fa-phone-volume', 'can' => 'page.debt_collection', 'roles' => ['admin', 'accountant', 'doctor']],
                 ['page' => 'accountant/call-reports', 'url' => 'accountant/call-reports.php', 'label' => 'ڕاپۆرتی پەیوەندییەکان', 'icon' => 'fa-chart-bar', 'can' => 'page.debt_collection', 'roles' => ['admin', 'accountant', 'doctor']],

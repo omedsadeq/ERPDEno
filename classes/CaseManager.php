@@ -416,6 +416,84 @@ class CaseManager {
     public const WORK_STATUS_SQL = "(CASE WHEN ct.status = 'pending' AND ct.done_at IS NOT NULL THEN 'completed' ELSE ct.status END)";
 
     /**
+     * نوێ / کۆن. A کۆن case is work from before this system: its receipts may
+     * carry دراوی پێشوو (CaseInvoice::setPriorPaid), money that lowers the debt
+     * and never enters a cashbox.
+     *
+     * While no receipt has reached the accountant, the open receipts ARE the
+     * old work and move to the old day, so they stay out of today's figures.
+     * Once a receipt is sent or approved, $mayOnLocked says whether this user
+     * may still switch, and nothing is re-dated — an approved receipt keeps
+     * its day, and an open one beside it may be today's new work. All that
+     * changes is that دراوی پێشوو can be written. Going back to نوێ is refused
+     * while a sent or approved receipt still holds دراوی پێشوو.
+     */
+    public function setHistorical($caseId, bool $make, $date, $actorId, bool $mayOnLocked = false) {
+        $case = $this->db->fetch('SELECT * FROM cases WHERE id = :id', ['id' => (int)$caseId]);
+        if (!$case) {
+            return ['success' => false, 'message' => 'کەیس نەدۆزرایەوە'];
+        }
+        $date = trim((string)$date);
+        if ($make) {
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || strtotime($date) === false) {
+                return ['success' => false, 'message' => 'بەرواری کەیسی کۆن دیاری بکە'];
+            }
+            if ($date > date('Y-m-d')) {
+                return ['success' => false, 'message' => 'بەرواری کەیسی کۆن ناتوانێت لە داهاتوودا بێت'];
+            }
+        }
+        $locked = (bool)$this->db->fetch(
+            "SELECT id FROM case_invoices WHERE case_id = :cid AND accounting_status NOT IN ('draft','returned','cancelled') LIMIT 1",
+            ['cid' => (int)$caseId]
+        );
+        if ($locked && !$mayOnLocked) {
+            return ['success' => false, 'message' => 'وەسڵی ئەم کەیسە نێردراوە بۆ ژمێریار — ناتوانرێت جۆری کەیس بگۆڕدرێت'];
+        }
+        if (!$make && $locked && $this->db->fetch(
+            "SELECT id FROM case_invoices WHERE case_id = :cid AND accounting_status IN ('sent','approved')
+               AND prior_paid_amount > 0.009 LIMIT 1",
+            ['cid' => (int)$caseId]
+        )) {
+            return ['success' => false, 'message' => 'وەسڵێکی نێردراو یان پەسەندکراوی ئەم کەیسە دراوی پێشووی لەسەرە — سەرەتا ئەو بڕە بکە بە سفر'];
+        }
+        $changes = [
+            'is_historical'   => $make ? 1 : 0,
+            'historical_date' => $make ? $date : null,
+        ];
+        $this->db->beginTransaction();
+        try {
+            $this->db->update('cases', $changes, 'id = :id', ['id' => (int)$caseId]);
+            if ($make && !$locked) {
+                // The open receipts are the old work: date them on the old day
+                // so they stay out of today's production figures.
+                $this->db->query(
+                    "UPDATE case_invoices SET work_date = :d WHERE case_id = :cid AND accounting_status IN ('draft','returned')",
+                    ['d' => $date, 'cid' => (int)$caseId]
+                );
+                $this->db->query(
+                    "UPDATE case_treatments ct JOIN case_invoices ci ON ci.id = ct.invoice_id
+                        SET ct.performed_date = CONCAT(:d, ' ', TIME(COALESCE(ct.performed_date, ct.created_at)))
+                      WHERE ci.case_id = :cid AND ci.accounting_status IN ('draft','returned')",
+                    ['d' => $date, 'cid' => (int)$caseId]
+                );
+            } elseif (!$make) {
+                // A case that is no longer historical cannot keep pre-system money.
+                $this->db->query(
+                    "UPDATE case_invoices SET prior_paid_amount = 0 WHERE case_id = :cid AND accounting_status IN ('draft','returned')",
+                    ['cid' => (int)$caseId]
+                );
+            }
+            AuditLog::logChange($locked ? 'case_historical_changed_after_send' : 'case_historical_changed',
+                'cases', (int)$caseId, $case, $changes, $actorId ? (int)$actorId : null);
+            $this->db->commit();
+        } catch (Exception $e) {
+            $this->db->rollback();
+            return ['success' => false, 'message' => $e->getMessage()];
+        }
+        return ['success' => true, 'locked' => $locked];
+    }
+
+    /**
      * ئیشی تەواوبوو — put the ✓ on this work, or take it off. It says the work
      * is done, not that it is paid: no total, receipt or payment is touched, so
      * it is free on a receipt the accountant already has and on a closed case.

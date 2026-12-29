@@ -196,23 +196,39 @@ class CaseInvoice {
      * work — it would be dated, and counted, on that day.
      */
     public function getOrCreateActiveDraft($caseId, $userId) {
+        $open = $this->activeDraftId($caseId);
+        if ($open) {
+            return $open;
+        }
+        $oldDay = $this->historicalDay($caseId);
+        $firstReceipt = !$this->db->fetch("SELECT id FROM case_invoices WHERE case_id = :cid AND accounting_status <> 'cancelled' LIMIT 1", ['cid' => (int)$caseId]);
+        $workDate = ($oldDay !== null && $firstReceipt) ? $oldDay : date('Y-m-d');
+        $made = $this->createDraft($caseId, $workDate, $userId);
+        return !empty($made['success']) ? (int)$made['invoice_id'] : null;
+    }
+
+    /** The day a کۆن case's old work was done, or null for an ordinary case. */
+    private function historicalDay($caseId) {
+        $case = $this->db->fetch("SELECT is_historical, historical_date FROM cases WHERE id = :id", ['id' => (int)$caseId]);
+        return (!empty($case['is_historical']) && !empty($case['historical_date'])) ? $case['historical_date'] : null;
+    }
+
+    /**
+     * The open receipt new work would go onto right now, or 0 — the look
+     * without the make of getOrCreateActiveDraft(), for a check that must not
+     * leave an empty receipt behind when it says no.
+     */
+    public function activeDraftId($caseId) {
         // A historical case's first receipt belongs to the day the old work was
         // done, so it never lands in today's production figures — and while it
         // is open, the old work keeps going on it.
-        $case = $this->db->fetch("SELECT is_historical, historical_date FROM cases WHERE id = :id", ['id' => (int)$caseId]);
-        $oldDay = (!empty($case['is_historical']) && !empty($case['historical_date'])) ? $case['historical_date'] : null;
+        $oldDay = $this->historicalDay($caseId);
         $row = $this->db->fetch(
             "SELECT id FROM case_invoices WHERE case_id = :cid AND accounting_status IN ('draft','returned') AND work_date IN (:today, :old)
              ORDER BY (work_date = :today2) DESC, invoice_seq DESC LIMIT 1",
             ['cid' => (int)$caseId, 'today' => date('Y-m-d'), 'old' => $oldDay ?? date('Y-m-d'), 'today2' => date('Y-m-d')]
         );
-        if ($row) {
-            return (int)$row['id'];
-        }
-        $firstReceipt = !$this->db->fetch("SELECT id FROM case_invoices WHERE case_id = :cid AND accounting_status <> 'cancelled' LIMIT 1", ['cid' => (int)$caseId]);
-        $workDate = ($oldDay !== null && $firstReceipt) ? $oldDay : date('Y-m-d');
-        $made = $this->createDraft($caseId, $workDate, $userId);
-        return !empty($made['success']) ? (int)$made['invoice_id'] : null;
+        return $row ? (int)$row['id'] : 0;
     }
 
     /**

@@ -349,6 +349,11 @@
 .rt-combo-item mark { background: #fff2ab; color: inherit; padding: 0; border-radius: 2px; }
 .rt-combo-empty { padding: 10px; font-size: 12px; color: #8a97a5; text-align: center; }
 input.rt-in-qty, input.rt-in-price { text-align: center; -moz-appearance: textfield; }
+/* the same two boxes while a row is edited with the pencil: the arrows and the
+   padding left no room for the number itself */
+td.is-editing input[type="number"].rt-field { text-align: center; padding-inline: 3px; -moz-appearance: textfield; }
+td.is-editing input[type="number"].rt-field::-webkit-outer-spin-button,
+td.is-editing input[type="number"].rt-field::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 input.rt-in-qty::-webkit-outer-spin-button, input.rt-in-qty::-webkit-inner-spin-button,
 input.rt-in-price::-webkit-outer-spin-button, input.rt-in-price::-webkit-inner-spin-button {
     -webkit-appearance: none; margin: 0;
@@ -744,3 +749,40 @@ input.rt-in-price::-webkit-outer-spin-button, input.rt-in-price::-webkit-inner-s
 @media(max-width:1100px) { .ic-fields { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media(max-width:750px) { .ic-editor { padding:10px 8px; } .ic-fields,.ic-summary { grid-template-columns:1fr; } .ic-summary { gap:4px; } .ic-bottom { align-items:stretch; flex-direction:column; } .ic-buttons .vt-btn { flex:1; justify-content:center; } }
 @media print { .ic-editor,.vt-btn--edit { display:none !important; } }
+
+/* ── «هەموو ئیشەکان»: the whole case in one table (cases/partials/all_work_pane.php) ──
+   The receipts that are with the accountant, each under its own day; the open
+   receipts show whole right under it. */
+.vt-tab--all .vt-tab-date { font-weight: 700; }
+.vt-all { margin-bottom: 14px; }
+.vt-all.is-empty { display: none; }
+.aw-table .aw-receipt td { background: #f3f6fa; border-top: 2px solid #d5dde7; padding: 6px 10px; text-align: start; }
+.aw-receipt-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; }
+.aw-date { font-weight: 700; color: #1f2d3d; white-space: nowrap; }
+.aw-no, .aw-doctor { color: #5b6b7c; white-space: nowrap; }
+.aw-receipt-total { margin-inline-start: auto; font-weight: 700; color: #1f2d3d; }
+.aw-none td { color: #8a97a5; text-align: center; font-size: 12px; }
+/* on a phone every cell is labelled from the header (includes/footer.php); a receipt's line is not a cell of the «ژ» column */
+table.responsive-table.aw-table tr.aw-receipt td::before,
+table.responsive-table.aw-table tr.aw-none td::before { content: none !important; display: none !important; }
+.aw-sum td { font-weight: 700; background: #fafbfc; }
+.aw-sum td:first-child { text-align: start; }
+.aw-sum-note { font-weight: 400; color: #8a97a5; font-size: 11px; }
+.aw-paid { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; font-size: 12.5px; }
+.aw-paid-title { font-weight: 700; color: #137a37; }
+.aw-pay { display: inline-flex; gap: 6px; align-items: baseline; padding: 3px 9px; border-radius: 12px; background: rgba(19,122,55,.1); color: #0f5c2a; }
+.aw-pay.is-waiting { background: rgba(176,117,5,.14); color: #8a5a00; }
+.aw-pay small { opacity: .85; }
+.aw-paid-more { font-size: 12px; }
+.aw-next { margin-top: 10px; padding: 7px 12px; border-radius: 6px; background: #eef6ff; color: #0f4c81; font-size: 12.5px; }
+.wd-pill .wd-day { font-weight: 400; font-size: .92em; opacity: .92; }
+
+/* ── ئیشی دووبارە: «هەمان ئیشە یان ئیشێکی نوێیە؟» (cases/view.php repeatAsk) ── */
+.ra-overlay { z-index: 12000; }
+.ra-lead { margin: 0 0 8px; }
+.ra-list { display: grid; gap: 6px; max-height: 240px; overflow: auto; }
+.ra-row { border: 1px solid #f0d9a8; background: #fffaf0; border-radius: 8px; padding: 8px 10px; display: grid; gap: 2px; }
+.ra-what b { color: #1f2d3d; }
+.ra-what span { color: #5b6b7c; margin-inline-start: 6px; }
+.ra-when, .ra-money { font-size: 12px; color: #5b6b7c; }
+.ra-note { margin: 10px 0 0; font-size: 12.5px; line-height: 1.8; color: #7a4a12; background: #fff8ee; border-radius: 6px; padding: 8px 10px; }
